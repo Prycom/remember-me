@@ -1,5 +1,7 @@
 Rolling test builds for Linux x86_64 and Windows 10/11 x64.
 
+- Round avatars crop non-square photos to a centered square before masking and stay circular at any window width or terminal cell aspect; the "как есть" mode remains unchanged.
+- Settings rows and sections have icons for quicker scanning.
 - Chat messages can be copied with `c`; text can be selected by mouse drag or `v` + arrows, and copied with `Ctrl+Shift+C`.
 - Pasted text longer than 1200 bytes is saved as a private `.txt` file and sent through the existing consent-based transfer flow.
 - Noise suppression gains 1–3 strength levels; 2–3 add an STFT spectral post-filter after RNNoise (+10 ms latency).

@@ -660,6 +660,33 @@ fn render_incoming(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
 
 // ── SETTINGS ───────────────────────────────────────────────────────────────
 
+const SETTING_ICONS: [&str; crate::app::SETTINGS_ROWS] = [
+    "👤",       // ROW_NAME
+    "🔌",       // ROW_PORT
+    "🎤",       // ROW_GAIN_IN
+    "🔊",       // ROW_GAIN_PEER
+    "🎙️",       // ROW_MIC_MODE
+    "📈",       // ROW_VAD
+    "🔇",       // ROW_GATE
+    "🎛️",       // ROW_IN_DEV
+    "🎧",       // ROW_OUT_DEV
+    "🔁",       // ROW_ECHO
+    "🌐",       // ROW_SERVER
+    "📊",       // ROW_AUTO_GAIN
+    "🎵",       // ROW_FILTER
+    "🧹",       // ROW_DENOISE
+    "📥",       // ROW_DOWNLOAD
+    "🔄",       // ROW_AUTO_UPDATE
+    "🖼️",       // ROW_AVATAR
+    "🎨",       // ROW_AVATAR_STYLE
+    "🗑️",       // ROW_AVATAR_CLEAR
+    "🔍",       // ROW_AVATAR_RESOLUTION
+    "⭕",       // ROW_AVATAR_ROUND
+    "📺",       // ROW_MEDIA_VIEW
+    "📋",       // ROW_CLIPBOARD
+];
+const SETTING_SECTION_ICONS: [&str; 5] = ["👤", "🔌", "🎵", "📁", "🔄"];
+
 fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
     if let Some(pick) = &app.dev_pick {
         return render_dev_pick(app, f, ui, body, pick.input, pick.idx);
@@ -865,16 +892,29 @@ fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
             lines.push(Line::from(""));
             line_rows.push(None);
         }
-        lines.push(Line::from(Span::styled(*title, accent().bold())));
+        let section_icon = SETTING_SECTION_ICONS
+            .get(section_index)
+            .copied()
+            .unwrap_or("•");
+        lines.push(Line::from(Span::styled(
+            format!("{section_icon} {title}"),
+            accent().bold(),
+        )));
         line_rows.push(None);
         for &i in *section {
             let (label, val) = &rows[i];
-            let marker = if i == app.settings_sel && app.edit.is_none() {
+            let icon = SETTING_ICONS.get(i).copied().unwrap_or("•");
+            let selected = i == app.settings_sel;
+            let marker = if selected && app.edit.is_none() {
                 Span::styled("▸ ", accent().bold())
             } else {
                 Span::raw("  ")
             };
-            let prefix_width = 2 + unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + 2;
+            let prefix_width = 2
+                + unicode_width::UnicodeWidthStr::width(icon) as u16
+                + 1
+                + unicode_width::UnicodeWidthStr::width(label.as_str()) as u16
+                + 2;
             let val = if let Some((row, buf)) = &app.edit {
                 if *row == i {
                     let (visible, cursor) = call::input_window(
@@ -900,6 +940,10 @@ fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
             }
             lines.push(Line::from(vec![
                 marker,
+                Span::styled(
+                    format!("{icon} "),
+                    if selected { accent() } else { dim() },
+                ),
                 Span::raw(label.clone()),
                 Span::raw("  "),
                 Span::styled(val, val_style),
@@ -1664,10 +1708,18 @@ mod tests {
         for height in [12, 24] {
             app.settings_sel = crate::app::ROW_AUTO_UPDATE;
             let screen = draw_ui(&app, 80, height).0;
-            assert!(screen.contains("▸ автообновление [F5]"));
+            let row = screen
+                .lines()
+                .find(|line| line.contains("автообновление [F5]"))
+                .unwrap_or("");
+            assert!(row.contains("▸") && row.contains("🔄"), "{row:?}");
             app.settings_sel = crate::app::ROW_NAME;
             let screen = draw_ui(&app, 80, height).0;
-            assert!(screen.contains("▸ имя  Лексей"));
+            let row = screen
+                .lines()
+                .find(|line| line.contains("имя  Лексей"))
+                .unwrap_or("");
+            assert!(row.contains("▸") && row.contains("👤"), "{row:?}");
         }
     }
 
@@ -1679,20 +1731,33 @@ mod tests {
         for height in [12, 24] {
             app.settings_sel = crate::app::ROW_VAD;
             let screen = draw_ui(&app, 80, height).0;
-            assert!(screen.contains("▸ порог VOX  25"));
+            let row = screen
+                .lines()
+                .find(|line| line.contains("порог VOX  25"))
+                .unwrap_or("");
+            assert!(row.contains("▸") && row.contains("📈"), "{row:?}");
             assert!(screen.contains("[Esc] вернуться к звонку"));
             app.settings_sel = crate::app::ROW_FILTER;
             let screen = draw_ui(&app, 80, height).0;
-            assert!(screen.contains("▸ фильтр голоса (лёгкий)  ВЫКЛ"));
+            let row = screen
+                .lines()
+                .find(|line| line.contains("фильтр голоса (лёгкий)  ВЫКЛ"))
+                .unwrap_or("");
+            assert!(row.contains("▸") && row.contains("🎵"), "{row:?}");
             app.settings_sel = crate::app::ROW_DENOISE;
             let screen = draw_ui(&app, 80, height).0;
-            assert!(screen.contains("▸ шумоподавление  ВЫКЛ"));
+            let row = screen
+                .lines()
+                .find(|line| line.contains("шумоподавление  ВЫКЛ"))
+                .unwrap_or("");
+            assert!(row.contains("▸") && row.contains("🧹"), "{row:?}");
             app.engine.params.set_noise_suppression(true);
-            assert!(
-                draw_ui(&app, 80, height)
-                    .0
-                    .contains("▸ шумоподавление  ВКЛ")
-            );
+            let screen = draw_ui(&app, 80, height).0;
+            let row = screen
+                .lines()
+                .find(|line| line.contains("шумоподавление  ВКЛ"))
+                .unwrap_or("");
+            assert!(row.contains("▸") && row.contains("🧹"), "{row:?}");
             app.engine.params.set_noise_suppression(false);
         }
     }

@@ -362,6 +362,91 @@ impl Avatar {
             )
         })
     }
+
+    /// Center square crop of the opaque content. Non-square photos are
+    /// contained with transparent padding in the stored square avatar; round
+    /// rendering uses this crop so the mask stays a circle instead of
+    /// clipping the padded rectangle into an oval.
+    pub fn cover_crop(&self) -> Option<(usize, usize, usize)> {
+        let side = self.side();
+        if side == 0 {
+            return None;
+        }
+        let (mut x0, mut y0, mut x1, mut y1) = (side, side, 0, 0);
+        let mut found = false;
+        match &self.rgba {
+            Some(rgba) => {
+                for y in 0..side {
+                    for x in 0..side {
+                        if rgba[(y * side + x) * 4 + 3] != 0 {
+                            found = true;
+                            x0 = x0.min(x);
+                            y0 = y0.min(y);
+                            x1 = x1.max(x + 1);
+                            y1 = y1.max(y + 1);
+                        }
+                    }
+                }
+            }
+            None => {
+                for y in 0..side {
+                    for x in 0..side {
+                        if self.pixels[y * side + x] != 0 {
+                            found = true;
+                            x0 = x0.min(x);
+                            y0 = y0.min(y);
+                            x1 = x1.max(x + 1);
+                            y1 = y1.max(y + 1);
+                        }
+                    }
+                }
+            }
+        }
+        if !found {
+            return None;
+        }
+        let width = x1 - x0;
+        let height = y1 - y0;
+        let side = width.min(height);
+        Some((x0 + (width - side) / 2, y0 + (height - side) / 2, side))
+    }
+}
+
+/// Crop an RGBA image to the centered square of its opaque bounding box.
+/// Returns None when the image is already an opaque square (no change needed).
+pub fn cover_square_rgba(image: &image::RgbaImage) -> Option<image::RgbaImage> {
+    let (w, h) = image.dimensions();
+    if w == 0 || h == 0 {
+        return None;
+    }
+    let mut x0 = w;
+    let mut y0 = h;
+    let mut x1 = 0u32;
+    let mut y1 = 0u32;
+    let mut found = false;
+    for y in 0..h {
+        for x in 0..w {
+            if image.get_pixel(x, y)[3] != 0 {
+                found = true;
+                x0 = x0.min(x);
+                y0 = y0.min(y);
+                x1 = x1.max(x + 1);
+                y1 = y1.max(y + 1);
+            }
+        }
+    }
+    if !found {
+        return None;
+    }
+    let bw = x1 - x0;
+    let bh = y1 - y0;
+    let side = bw.min(bh);
+    let cx = x0 + (bw - side) / 2;
+    let cy = y0 + (bh - side) / 2;
+    if cx == 0 && cy == 0 && side == w && side == h {
+        return None;
+    }
+    Some(image::imageops::crop_imm(image, cx, cy, side, side).to_image())
 }
 fn dist(a: [u8; 3], b: [u8; 3]) -> u32 {
     (0..3)
@@ -425,18 +510,26 @@ impl<'a> Portrait<'a> {
         let side = self.avatar.side();
         let left = area.x + (area.width - width) / 2;
         let top = area.y + (area.height - height) / 2;
+        let cover = if round { self.avatar.cover_crop() } else { None };
+        let map = |px: u16, py: u16| -> (usize, usize) {
+            if let Some((cx, cy, cs)) = cover {
+                (
+                    cx + px as usize * cs / width as usize,
+                    cy + py as usize * cs / (height as usize * 2),
+                )
+            } else {
+                (
+                    px as usize * side / width as usize,
+                    py as usize * side / (height as usize * 2),
+                )
+            }
+        };
         for y in 0..height {
             for x in 0..width {
-                let mut upper = self.avatar.color_at(
-                    x as usize * side / width as usize,
-                    y as usize * 2 * side / (height as usize * 2),
-                    side,
-                );
-                let mut lower = self.avatar.color_at(
-                    x as usize * side / width as usize,
-                    (y as usize * 2 + 1) * side / (height as usize * 2),
-                    side,
-                );
+                let (upper_x, upper_y) = map(x, y * 2);
+                let (lower_x, lower_y) = map(x, y * 2 + 1);
+                let mut upper = self.avatar.color_at(upper_x, upper_y, side);
+                let mut lower = self.avatar.color_at(lower_x, lower_y, side);
                 if round {
                     let circle = |py: u16| {
                         ((x as f32 + 0.5) / width as f32 * 2.0 - 1.0).powi(2)
@@ -800,6 +893,47 @@ mod tests {
             }
         }
     }
+    #[test]
+    fn round_avatars_crop_letterboxed_photos_to_a_square_before_masking() {
+        let mut image = image::RgbaImage::from_pixel(16, 16, image::Rgba([0, 0, 0, 0]));
+        for y in 4..12 {
+            for x in 0..16 {
+                image.put_pixel(x, y, image::Rgba([200, 40, 20, 255]));
+            }
+        }
+        let avatar = Avatar::full_color(image);
+        assert_eq!(avatar.cover_crop(), Some((4, 4, 8)));
+        let cropped = cover_square_rgba(&avatar.rgba()).unwrap();
+        assert_eq!(cropped.dimensions(), (8, 8));
+        assert!(cropped.pixels().all(|p| p[3] == 255));
+        let full = Avatar::full_color(image::RgbaImage::from_pixel(
+            8,
+            8,
+            image::Rgba([1, 2, 3, 255]),
+        ));
+        assert_eq!(full.cover_crop(), Some((0, 0, 8)));
+        assert!(cover_square_rgba(&full.rgba()).is_none());
+
+        let area = Rect::new(0, 0, 8, 4);
+        let mut rounded = Buffer::empty(area);
+        Portrait {
+            avatar: &avatar,
+            mode: AvatarStyle::Pixel,
+        }
+        .rounded(true)
+        .render(area, &mut rounded);
+        let mut as_is = Buffer::empty(area);
+        Portrait {
+            avatar: &avatar,
+            mode: AvatarStyle::Pixel,
+        }
+        .rounded(false)
+        .render(area, &mut as_is);
+        assert_ne!(rounded[(4, 0)].symbol(), " ");
+        assert_eq!(as_is[(4, 0)].symbol(), " ");
+        assert_eq!(rounded[(0, 0)].symbol(), " ");
+    }
+
     #[test]
     fn detail_preserves_fine_source_pixels_and_old_configs_still_load() {
         let path =

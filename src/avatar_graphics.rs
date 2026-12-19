@@ -85,19 +85,41 @@ impl Thumbnails {
             .name("terminal-images".into())
             .spawn(move || {
                 while let Ok((key, source, id)) = receive.recv() {
-                    let image = source.rgba();
+                    let mut image = source.rgba();
+                    if key.3 & 2 != 0
+                        && let Some(square) = crate::avatar::cover_square_rgba(&image)
+                    {
+                        image = square;
+                    }
                     let filter = if key.3 & 1 != 0 {
                         image::imageops::FilterType::Lanczos3
                     } else {
                         image::imageops::FilterType::Nearest
                     };
                     let resize = Resize::Scale(Some(filter));
-                    let dynamic = image::DynamicImage::ImageRgba8(image);
+                    let dynamic = image::DynamicImage::ImageRgba8(image.clone());
                     let size = resize.size_for(&dynamic, font, Size::new(key.1, key.2));
-                    let mut resized = resize.resize(&dynamic, font, size, None).into_rgba8();
-                    if key.3 & 2 != 0 {
-                        round_image(&mut resized);
-                    }
+                    let resized = if key.3 & 2 != 0 {
+                        // Mask a physical-pixel square, then center it on the
+                        // full cell-box canvas. Terminals whose font is not
+                        // exactly 1:2 otherwise stretch the masked oval.
+                        let canvas_width = u32::from(size.width) * u32::from(font.width);
+                        let canvas_height = u32::from(size.height) * u32::from(font.height);
+                        let side = canvas_width.min(canvas_height).max(1);
+                        let mut circle = image::imageops::resize(&image, side, side, filter);
+                        round_image(&mut circle);
+                        let mut canvas = image::RgbaImage::from_pixel(
+                            canvas_width.max(1),
+                            canvas_height.max(1),
+                            image::Rgba([0, 0, 0, 0]),
+                        );
+                        let x = (canvas_width.saturating_sub(side) / 2) as i64;
+                        let y = (canvas_height.saturating_sub(side) / 2) as i64;
+                        image::imageops::overlay(&mut canvas, &circle, x, y);
+                        canvas
+                    } else {
+                        resize.resize(&dynamic, font, size, None).into_rgba8()
+                    };
                     let resized = image::DynamicImage::ImageRgba8(resized);
                     let protocol = if kitty {
                         ratatui_image::protocol::kitty::Kitty::new(resized, size, id, false, false)
@@ -713,6 +735,66 @@ mod tests {
             "closing the profile lost the image's only transmission"
         );
     }
+    #[test]
+    fn round_native_avatars_fill_the_circle_from_letterboxed_content() {
+        let mut source = image::RgbaImage::from_pixel(32, 32, image::Rgba([0, 0, 0, 0]));
+        for y in 8..24 {
+            for x in 0..32 {
+                source.put_pixel(x, y, image::Rgba([220, 80, 30, 255]));
+            }
+        }
+        let avatar = Arc::new(Avatar::full_color(source));
+        let mut picker = Picker::halfblocks();
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let mut thumbs = Thumbnails::default();
+        thumbs.configure(picker);
+        let mut terminal = Terminal::new(TestBackend::new(24, 12)).unwrap();
+        let rounded = prepared(&mut thumbs, &mut terminal, &avatar, Size::new(8, 4), true);
+        assert_eq!(rounded.len(), 80 * 80 * 4);
+        assert_eq!(rounded[(40 * 80 + 40) * 4 + 3], 255);
+        // Top of the circle must be filled from the cropped photo, not the
+        // transparent letterbox band of the contained portrait.
+        assert_eq!(rounded[(10 * 80 + 40) * 4 + 3], 255);
+        assert_eq!(rounded[3], 0);
+
+        let as_is = prepared(&mut thumbs, &mut terminal, &avatar, Size::new(8, 4), false);
+        assert_eq!(as_is.len(), 80 * 80 * 4);
+        assert_eq!(as_is[(40 * 80 + 40) * 4 + 3], 255);
+        assert_eq!(as_is[(10 * 80 + 40) * 4 + 3], 0);
+    }
+
+    #[test]
+    fn round_native_avatar_stays_circular_with_non_2_to_1_font_cells() {
+        let avatar = Arc::new(Avatar::full_color(image::RgbaImage::from_pixel(
+            32,
+            32,
+            image::Rgba([40, 180, 90, 255]),
+        )));
+        #[allow(deprecated)]
+        let mut picker = Picker::from_fontsize(ratatui_image::FontSize::new(11, 27));
+        picker.set_protocol_type(ProtocolType::Kitty);
+        let mut thumbs = Thumbnails::default();
+        thumbs.configure(picker);
+        let mut terminal = Terminal::new(TestBackend::new(24, 12)).unwrap();
+        let raw = prepared(&mut thumbs, &mut terminal, &avatar, Size::new(8, 4), true);
+        let width = 88usize;
+        let height = 108usize;
+        assert_eq!(raw.len(), width * height * 4);
+        let (mut x0, mut y0, mut x1, mut y1) = (width, height, 0, 0);
+        for y in 0..height {
+            for x in 0..width {
+                if raw[(y * width + x) * 4 + 3] > 127 {
+                    x0 = x0.min(x);
+                    y0 = y0.min(y);
+                    x1 = x1.max(x + 1);
+                    y1 = y1.max(y + 1);
+                }
+            }
+        }
+        assert_eq!(x1 - x0, y1 - y0, "circle bbox {x0}..{x1} x {y0}..{y1}");
+        assert!(y0 > 0 && y1 < height, "circle must be centered in the cell box");
+    }
+
     #[test]
     fn native_thumbnails_keep_more_detail_inside_the_same_small_rectangle() {
         let mut picker = Picker::halfblocks();
