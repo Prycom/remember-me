@@ -85,6 +85,11 @@ pub fn action_for(k: &KeyEvent, app: &App) -> Option<Action> {
     if app.file_input.is_some() {
         return match k.code {
             KeyCode::Backspace => Some(Action::Backspace),
+            KeyCode::Left => Some(Action::Left),
+            KeyCode::Right => Some(Action::Right),
+            KeyCode::Home => Some(Action::Home),
+            KeyCode::End => Some(Action::End),
+            KeyCode::Delete => Some(Action::Delete),
             KeyCode::Enter if k.kind == KeyEventKind::Press => Some(Action::Confirm),
             KeyCode::Esc if k.kind == KeyEventKind::Press => Some(Action::Cancel),
             KeyCode::Char(c) if plain(k.modifiers) => Some(Action::Insert(typed(c, k.modifiers))),
@@ -105,6 +110,11 @@ pub fn action_for(k: &KeyEvent, app: &App) -> Option<Action> {
     if app.edit.is_some() {
         return match k.code {
             KeyCode::Backspace => Some(Action::Backspace),
+            KeyCode::Left => Some(Action::Left),
+            KeyCode::Right => Some(Action::Right),
+            KeyCode::Home => Some(Action::Home),
+            KeyCode::End => Some(Action::End),
+            KeyCode::Delete => Some(Action::Delete),
             KeyCode::Enter | KeyCode::Esc if k.kind != KeyEventKind::Repeat => {
                 Some(Action::Confirm)
             }
@@ -134,6 +144,8 @@ pub fn action_for(k: &KeyEvent, app: &App) -> Option<Action> {
             KeyCode::Home => Some(Action::Home),
             KeyCode::End => Some(Action::End),
             KeyCode::Delete => Some(Action::Delete),
+            KeyCode::Up if app.screen == Screen::Connect => Some(Action::Up),
+            KeyCode::Down if app.screen == Screen::Connect => Some(Action::Down),
             KeyCode::Enter if !repeating => Some(Action::Confirm),
             KeyCode::Esc if !repeating => Some(Action::Cancel),
             KeyCode::Char(c) if plain(k.modifiers) => Some(Action::Insert(typed(c, k.modifiers))),
@@ -644,12 +656,41 @@ mod tests {
             action_for(&key_mod(KeyCode::Char('a'), KeyModifiers::SHIFT), &app),
             Some(Action::Insert('A'))
         );
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Delete,
+        ] {
+            let expected = match code {
+                KeyCode::Left => Action::Left,
+                KeyCode::Right => Action::Right,
+                KeyCode::Home => Action::Home,
+                KeyCode::End => Action::End,
+                KeyCode::Delete => Action::Delete,
+                _ => unreachable!(),
+            };
+            assert_eq!(action_for(&key(code), &app), Some(expected));
+        }
         assert_eq!(
             action_for(&key(KeyCode::Enter), &app),
             Some(Action::Confirm)
         );
         app.edit = None;
         assert_eq!(action_for(&key(KeyCode::Char('m')), &app), None);
+
+        app.file_input = Some(String::new());
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::End,
+            KeyCode::Delete,
+        ] {
+            assert!(action_for(&key(code), &app).is_some());
+        }
+        app.file_input = None;
     }
 
     #[test]

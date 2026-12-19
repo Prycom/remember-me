@@ -112,16 +112,19 @@ def main():
                                   f'input_device = "Monitor of {names[who, "mic"]}"\n'
                                   f'output_device = "{names[who, "out"]}"\n'
                                   f'download_dir = "{root / ("downloads_" + who)}"\n'
-                                  f'server_addr = "{server if who == "a" else ""}"\n')
+                                  f'server_addr = "{server if who != "c" else ""}"\n')
             a = Client(binary, root, "a", ["--host"], graphics=True)
             clients.append(a)
             a.wait_log("код комнаты")
             code = re.search(r"код комнаты ([A-Z2-9]{4})", a.log()).group(1)
             a.wait_log("joined room")
-            b = Client(binary, root, "b", ["--connect", f"{code}@{server}"])
+            b = Client(binary, root, "b", ["--connect", code])
             clients.append(b)
             for client in clients:
                 client.wait_log("roster: 1 remote members")
+            history = root / "b" / "state" / "remember-me" / "logs" / "rooms.log"
+            wait(lambda: history.exists() and f"{code}@{server}" in history.read_text(),
+                 "short-code connection was not saved to room history")
             time.sleep(0.5)
             proxy.impair_profiles = True
             avatar = root / "avatar.png"

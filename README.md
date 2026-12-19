@@ -41,8 +41,11 @@ chmod +x remember-me-server
 
 ```sh
 ./remember-me --connect КОД@SERVER_IP:51900
+./remember-me --connect КОД
 ./remember-me --check-server SERVER_IP:51900
 ```
+
+Если указан только код комнаты, клиент подставляет адрес сервера из настроек. На экране «Позвонить» сохраняются последние 20 успешно открытых комнат: `↑` / `↓` или клик выбирают комнату, после чего можно сразу звонить или изменить адрес.
 
 Порт выбирается при запуске сервера и должен совпадать с адресом у клиентов. Для прямого звонка: `remember-me --host`, затем `remember-me --connect HOST_IP:51500` на другом компьютере.
 
@@ -72,7 +75,7 @@ chmod +x remember-me-server
 | Данные | Linux | Windows |
 | --- | --- | --- |
 | Настройки | `$XDG_CONFIG_HOME/remember-me/config.toml` или `~/.config/remember-me/config.toml` | `%APPDATA%\remember-me\config.toml` |
-| История чатов | `$XDG_STATE_HOME/remember-me/logs/` или `~/.local/state/remember-me/logs/` | `%LOCALAPPDATA%\remember-me\logs\` |
+| История чатов и комнат | `$XDG_STATE_HOME/remember-me/logs/` или `~/.local/state/remember-me/logs/` | `%LOCALAPPDATA%\remember-me\logs\` |
 | Принятые файлы | Системная папка Downloads или путь из настроек | Downloads или путь из настроек |
 | Вставленные картинки | Временная папка ОС или путь из настроек | Временная папка ОС или путь из настроек |
 

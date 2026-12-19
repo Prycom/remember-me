@@ -585,20 +585,33 @@ fn room_to_string(code: &[u8; 4]) -> String {
     code.iter().map(|c| *c as char).collect()
 }
 
+pub fn room_code_from_str(value: &str) -> Option<[u8; 4]> {
+    let bytes = value.trim().to_uppercase().into_bytes();
+    if bytes.len() != 4 || !bytes.iter().all(|c| ROOM_ALPHABET.contains(c)) {
+        return None;
+    }
+    let mut room = [0; 4];
+    room.copy_from_slice(&bytes);
+    Some(room)
+}
+
+pub fn resolve_connect_target(target: &str, configured_server: &str) -> Result<String, String> {
+    let target = target.trim();
+    if let Some(code) = room_code_from_str(target) {
+        let server = configured_server.trim();
+        if server.is_empty() {
+            return Err("для звонка по коду укажите адрес сервера в настройках".into());
+        }
+        Ok(format!("{}@{server}", room_to_string(&code)))
+    } else {
+        Ok(target.to_string())
+    }
+}
+
 /// Разбор строки цели `код@адрес` или `адрес`.
 fn split_room_target(target: &str) -> (Option<[u8; 4]>, String) {
     match target.split_once('@') {
-        Some((code, addr)) => {
-            let bytes = code.trim().to_uppercase().into_bytes();
-            let room = if bytes.len() == 4 && bytes.iter().all(|c| ROOM_ALPHABET.contains(c)) {
-                let mut r = [0u8; 4];
-                r.copy_from_slice(&bytes);
-                Some(r)
-            } else {
-                None
-            };
-            (room, addr.trim().to_string())
-        }
+        Some((code, addr)) => (room_code_from_str(code), addr.trim().to_string()),
         None => (None, target.trim().to_string()),
     }
 }
@@ -1115,5 +1128,29 @@ async fn run_joiner(
             continue 'outer;
         }
         break 'outer;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn short_room_codes_use_the_configured_server() {
+        assert_eq!(
+            resolve_connect_target(" k7t2 ", " relay.example:51900 ").unwrap(),
+            "K7T2@relay.example:51900"
+        );
+        assert_eq!(
+            resolve_connect_target("127.0.0.1:51500", "relay.example:51900").unwrap(),
+            "127.0.0.1:51500"
+        );
+        assert_eq!(
+            resolve_connect_target("K7T2@other:51900", "relay.example:51900").unwrap(),
+            "K7T2@other:51900"
+        );
+        assert!(resolve_connect_target("K7T2", " ").is_err());
+        assert!(room_code_from_str("I000").is_none());
+        assert!(room_code_from_str("K7T22").is_none());
     }
 }

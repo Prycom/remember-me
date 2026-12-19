@@ -70,7 +70,7 @@ pub struct DevPick {
     pub idx: usize, // 0 = «(по умолчанию)»
 }
 
-/// настройки: номер строки
+/// настройки: стабильный идентификатор поля, не его позиция на экране
 pub const ROW_NAME: usize = 0;
 pub const ROW_PORT: usize = 1;
 pub const ROW_GAIN_IN: usize = 2;
@@ -95,6 +95,41 @@ pub const ROW_AVATAR_ROUND: usize = 20;
 pub const ROW_MEDIA_VIEW: usize = 21;
 pub const ROW_CLIPBOARD: usize = 22;
 pub const SETTINGS_ROWS: usize = 23;
+pub const SETTINGS_SECTIONS: &[(&str, &[usize])] = &[
+    (
+        "Профиль и аватарка",
+        &[
+            ROW_NAME,
+            ROW_AVATAR,
+            ROW_AVATAR_STYLE,
+            ROW_AVATAR_RESOLUTION,
+            ROW_AVATAR_ROUND,
+            ROW_AVATAR_CLEAR,
+        ],
+    ),
+    ("Подключение", &[ROW_SERVER, ROW_PORT]),
+    (
+        "Микрофон и звук",
+        &[
+            ROW_IN_DEV,
+            ROW_OUT_DEV,
+            ROW_GAIN_IN,
+            ROW_GAIN_PEER,
+            ROW_MIC_MODE,
+            ROW_VAD,
+            ROW_GATE,
+            ROW_AUTO_GAIN,
+            ROW_FILTER,
+            ROW_DENOISE,
+            ROW_ECHO,
+        ],
+    ),
+    (
+        "Файлы и просмотр",
+        &[ROW_DOWNLOAD, ROW_CLIPBOARD, ROW_MEDIA_VIEW],
+    ),
+    ("Обновления", &[ROW_AUTO_UPDATE]),
+];
 
 const PENDING_TIMEOUT: Duration = Duration::from_secs(8);
 pub const DIAL_MAX_TXT: &str = "60";
@@ -137,6 +172,7 @@ pub struct App {
     pub chat_scroll: usize,
     pub chat_view_height: std::cell::Cell<usize>,
     pub file_input: Option<String>,
+    pub file_input_cursor: usize,
     pub chat_hits: RefCell<Vec<Hit>>,
     pub chat_layout: RefCell<Option<crate::chat_links::LayoutCache>>,
     pub chat_targets: RefCell<Vec<OpenTarget>>,
@@ -152,7 +188,13 @@ pub struct App {
     settings_focus: Focus,
     pub dev_pick: Option<DevPick>,
     pub edit: Option<(usize, String)>,
+    pub edit_cursor: usize,
     pub conn_input: String,
+    pub conn_cursor: usize,
+    pub conn_history: Option<usize>,
+    conn_history_draft: Option<(String, usize)>,
+    pub recent_rooms: Vec<String>,
+    recent_rooms_path: Option<std::path::PathBuf>,
     pub toast: Option<(String, Instant)>,
     pub quit: bool,
     update_result: Option<(
@@ -165,7 +207,11 @@ impl App {
     pub fn new(cfg: Config, engine: Arc<AudioEngine>) -> App {
         let storage_error = crate::storage::initialize().err();
         let automatic = cfg.auto_update;
+        let recent_rooms_path = crate::storage::recent_rooms_path();
+        let recent_rooms = crate::storage::load_recent_rooms(&recent_rooms_path);
         let mut app = Self::with_devices(cfg, engine, crate::audio::list_devices());
+        app.recent_rooms = recent_rooms;
+        app.recent_rooms_path = Some(recent_rooms_path);
         if (!app.cfg.avatar_contained
             || app
                 .cfg
@@ -242,6 +288,7 @@ impl App {
             chat_scroll: 0,
             chat_view_height: std::cell::Cell::new(0),
             file_input: None,
+            file_input_cursor: 0,
             chat_hits: RefCell::new(Vec::new()),
             chat_layout: RefCell::new(None),
             chat_targets: RefCell::new(Vec::new()),
@@ -254,7 +301,13 @@ impl App {
             settings_focus: Focus::Pane(Pane::Main),
             dev_pick: None,
             edit: None,
+            edit_cursor: 0,
             conn_input: String::new(),
+            conn_cursor: 0,
+            conn_history: None,
+            conn_history_draft: None,
+            recent_rooms: Vec::new(),
+            recent_rooms_path: None,
             toast: None,
             quit: false,
             update_result: None,
@@ -283,7 +336,9 @@ impl App {
                     self.engine.params.set_ptt_active(false);
                     self.overlay = None;
                     self.media = None;
-                    self.file_input = Some(path.display().to_string());
+                    let path_text = path.display().to_string();
+                    self.file_input_cursor = path_text.len();
+                    self.file_input = Some(path_text);
                     self.clipboard_files.push(path);
                     self.set_toast(
                         "картинка из буфера · Enter предложить файл · Esc отменить".into(),
@@ -635,6 +690,7 @@ impl App {
                 self.chat_layout.get_mut().take();
                 self.chat = load_chat_log(&key, &self.cfg.name);
                 self.peer_file = Some(key);
+                self.remember_room(&room, &server);
                 self.group_room = Some(format!("{room}@{server}"));
                 self.group_peers.clear();
                 self.chat_selected = None;
@@ -782,8 +838,17 @@ impl App {
     }
 
     pub fn start_connect(&mut self, target: String) {
+        let target = match crate::net::resolve_connect_target(&target, &self.cfg.server_addr) {
+            Ok(target) => target,
+            Err(error) => {
+                self.set_toast(error);
+                return;
+            }
+        };
         self.stop_session();
         self.engine.params.set_loopback(false);
+        self.conn_cursor = target.len();
+        self.conn_input = target.clone();
         self.save_all();
         let sess = crate::net::spawn(
             Start::Joiner {
@@ -986,34 +1051,45 @@ impl App {
             self.open_target(OpenTarget::Url(line.text[*start..*end].to_string()));
         }
     }
-    fn cursor(&self) -> usize {
-        let mut cursor = self.input_cursor.min(self.input.len());
-        while !self.input.is_char_boundary(cursor) {
+    fn text_cursor(text: &str, cursor: usize) -> usize {
+        let mut cursor = cursor.min(text.len());
+        while !text.is_char_boundary(cursor) {
             cursor -= 1;
         }
         cursor
     }
-    fn edit_input(&mut self, action: Action) {
-        let cursor = self.cursor();
-        self.input_cursor = match action {
-            Action::Left => self.input[..cursor]
-                .char_indices()
-                .next_back()
-                .map_or(0, |(i, _)| i),
-            Action::Right => self.input[cursor..]
-                .chars()
-                .next()
-                .map_or(cursor, |c| cursor + c.len_utf8()),
+    fn edit_text(text: &mut String, cursor: &mut usize, action: Action) {
+        let at = Self::text_cursor(text, *cursor);
+        *cursor = match action {
+            Action::Left => text[..at].char_indices().next_back().map_or(0, |(i, _)| i),
+            Action::Right => text[at..].chars().next().map_or(at, |c| at + c.len_utf8()),
             Action::Home => 0,
-            Action::End => self.input.len(),
+            Action::End => text.len(),
             Action::Delete => {
-                if let Some(c) = self.input[cursor..].chars().next() {
-                    self.input.replace_range(cursor..cursor + c.len_utf8(), "");
+                if let Some(c) = text[at..].chars().next() {
+                    text.replace_range(at..at + c.len_utf8(), "");
                 }
-                cursor
+                at
             }
-            _ => cursor,
+            _ => at,
         };
+    }
+    fn insert_text(text: &mut String, cursor: &mut usize, value: &str, max_len: usize) {
+        if text.len() + value.len() <= max_len {
+            let at = Self::text_cursor(text, *cursor);
+            text.insert_str(at, value);
+            *cursor = at + value.len();
+        }
+    }
+    fn backspace_text(text: &mut String, cursor: &mut usize) {
+        let at = Self::text_cursor(text, *cursor);
+        if let Some((previous, _)) = text[..at].char_indices().next_back() {
+            text.replace_range(previous..at, "");
+            *cursor = previous;
+        }
+    }
+    fn edit_input(&mut self, action: Action) {
+        Self::edit_text(&mut self.input, &mut self.input_cursor, action);
     }
 
     // ── клавиатура ─────────────────────────────────────────────────────────
@@ -1030,6 +1106,34 @@ impl App {
             self.log.remove(0);
         }
         self.log.push(message);
+    }
+    fn remember_room(&mut self, room: &str, server: &str) {
+        let target = format!("{}@{}", room.trim(), server.trim());
+        if room.len() != 4 || server.trim().is_empty() || target.chars().any(char::is_control) {
+            return;
+        }
+        self.recent_rooms
+            .retain(|saved| !saved.eq_ignore_ascii_case(&target));
+        self.recent_rooms.insert(0, target);
+        self.recent_rooms.truncate(20);
+        let saved = self
+            .recent_rooms_path
+            .as_ref()
+            .map(|path| crate::storage::save_recent_rooms(path, &self.recent_rooms));
+        if let Some(Err(error)) = saved {
+            self.push_log(format!("не удалось сохранить историю комнат: {error}"));
+        }
+    }
+    fn select_recent_room(&mut self, index: usize) {
+        let Some(target) = self.recent_rooms.get(index).cloned() else {
+            return;
+        };
+        if self.conn_history.is_none() {
+            self.conn_history_draft = Some((self.conn_input.clone(), self.conn_cursor));
+        }
+        self.conn_history = Some(index);
+        self.conn_cursor = target.len();
+        self.conn_input = target;
     }
     pub fn session_screen(&self) -> Screen {
         if self.screen == Screen::Settings {
@@ -1167,6 +1271,7 @@ impl App {
             match a {
                 Action::Confirm => {
                     let path = self.file_input.take().unwrap();
+                    self.file_input_cursor = 0;
                     self.send_file(&path);
                 }
                 Action::Cancel => {
@@ -1175,22 +1280,40 @@ impl App {
                             .retain(|p| p.to_string_lossy() != path.as_str());
                     }
                     self.file_input = None;
+                    self.file_input_cursor = 0;
                 }
                 Action::Insert(c) => {
-                    let path = self.file_input.as_mut().unwrap();
-                    if path.len() + c.len_utf8() <= 4096 {
-                        path.push(c);
-                    }
+                    let mut encoded = [0; 4];
+                    let value = c.encode_utf8(&mut encoded);
+                    Self::insert_text(
+                        self.file_input.as_mut().unwrap(),
+                        &mut self.file_input_cursor,
+                        value,
+                        4096,
+                    );
                 }
                 Action::Backspace => {
-                    self.file_input.as_mut().unwrap().pop();
+                    Self::backspace_text(
+                        self.file_input.as_mut().unwrap(),
+                        &mut self.file_input_cursor,
+                    );
                 }
                 Action::Paste(text) => {
                     let text = text.trim_end_matches(['\r', '\n']);
-                    let path = self.file_input.as_mut().unwrap();
-                    if path.len() + text.len() <= 4096 {
-                        path.push_str(text);
-                    }
+                    Self::insert_text(
+                        self.file_input.as_mut().unwrap(),
+                        &mut self.file_input_cursor,
+                        text,
+                        4096,
+                    );
+                }
+                a
+                @ (Action::Left | Action::Right | Action::Home | Action::End | Action::Delete) => {
+                    Self::edit_text(
+                        self.file_input.as_mut().unwrap(),
+                        &mut self.file_input_cursor,
+                        a,
+                    );
                 }
                 _ => {}
             }
@@ -1300,38 +1423,44 @@ impl App {
     }
 
     fn insert_char(&mut self, c: char) {
+        let mut encoded = [0; 4];
+        let value = c.encode_utf8(&mut encoded);
         if self.screen == Screen::Connect {
-            self.conn_input.push(c);
+            self.conn_history = None;
+            self.conn_history_draft = None;
+            Self::insert_text(&mut self.conn_input, &mut self.conn_cursor, value, 4096);
         } else if self.screen == Screen::Call && self.focus == Focus::Input {
-            if self.input.len() + c.len_utf8() <= crate::proto::TEXT_MAX {
-                let cursor = self.cursor();
-                self.input.insert(cursor, c);
-                self.input_cursor = cursor + c.len_utf8();
-            }
+            Self::insert_text(
+                &mut self.input,
+                &mut self.input_cursor,
+                value,
+                crate::proto::TEXT_MAX,
+            );
         }
     }
 
     fn backspace_char(&mut self) {
         if self.screen == Screen::Connect {
-            self.conn_input.pop();
+            self.conn_history = None;
+            self.conn_history_draft = None;
+            Self::backspace_text(&mut self.conn_input, &mut self.conn_cursor);
         } else if self.screen == Screen::Call && self.focus == Focus::Input {
-            let cursor = self.cursor();
-            if let Some((prev, _)) = self.input[..cursor].char_indices().next_back() {
-                self.input.replace_range(prev..cursor, "");
-                self.input_cursor = prev;
-            }
+            Self::backspace_text(&mut self.input, &mut self.input_cursor);
         }
     }
 
     fn paste_text(&mut self, s: String) {
         if self.screen == Screen::Connect {
-            self.conn_input.push_str(&s);
+            self.conn_history = None;
+            self.conn_history_draft = None;
+            Self::insert_text(&mut self.conn_input, &mut self.conn_cursor, &s, 4096);
         } else if self.screen == Screen::Call && self.focus == Focus::Input {
-            if self.input.len() + s.len() <= crate::proto::TEXT_MAX {
-                let cursor = self.cursor();
-                self.input.insert_str(cursor, &s);
-                self.input_cursor = cursor + s.len();
-            }
+            Self::insert_text(
+                &mut self.input,
+                &mut self.input_cursor,
+                &s,
+                crate::proto::TEXT_MAX,
+            );
         }
     }
 
@@ -1343,6 +1472,9 @@ impl App {
             Action::Host => self.start_host(),
             Action::Connect => {
                 self.conn_input.clear();
+                self.conn_cursor = 0;
+                self.conn_history = None;
+                self.conn_history_draft = None;
                 self.screen = Screen::Connect;
                 self.focus = Focus::Input;
             }
@@ -1364,12 +1496,38 @@ impl App {
         match a {
             Action::Confirm => {
                 let t = self.conn_input.trim().to_string();
-                if t.contains(':') && t.len() > 3 {
-                    self.conn_input = t.clone();
+                if crate::net::room_code_from_str(&t).is_some() || (t.contains(':') && t.len() > 3)
+                {
                     self.start_connect(t);
                 } else {
-                    self.set_toast("адрес в форме ip:port".into());
+                    self.set_toast("укажите ip:port, КОД@адрес или КОД комнаты".into());
                 }
+            }
+            Action::Up if !self.recent_rooms.is_empty() => {
+                let index = self
+                    .conn_history
+                    .map_or(0, |i| (i + 1).min(self.recent_rooms.len() - 1));
+                self.select_recent_room(index);
+            }
+            Action::Down => match self.conn_history {
+                Some(0) => {
+                    self.conn_history = None;
+                    if let Some((draft, cursor)) = self.conn_history_draft.take() {
+                        self.conn_input = draft;
+                        self.conn_cursor = cursor;
+                    }
+                }
+                Some(index) => self.select_recent_room(index - 1),
+                None => {}
+            },
+            Action::Click(Pane::Main, index) => self.select_recent_room(index),
+            Action::Delete => {
+                self.conn_history = None;
+                self.conn_history_draft = None;
+                Self::edit_text(&mut self.conn_input, &mut self.conn_cursor, Action::Delete);
+            }
+            a @ (Action::Left | Action::Right | Action::Home | Action::End) => {
+                Self::edit_text(&mut self.conn_input, &mut self.conn_cursor, a);
             }
             Action::Cancel => {
                 self.screen = Screen::Home;
@@ -1483,6 +1641,7 @@ impl App {
             Action::SendFile => {
                 self.engine.params.set_ptt_active(false);
                 self.file_input = Some(String::new());
+                self.file_input_cursor = 0;
                 self.selected_link = None;
             }
             Action::CancelFile => {
@@ -1626,36 +1785,52 @@ impl App {
         self.status = "завершаю звонок…".into();
     }
 
+    fn settings_move(&mut self, delta: isize) {
+        let rows: Vec<usize> = SETTINGS_SECTIONS
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .collect();
+        let current = rows
+            .iter()
+            .position(|row| *row == self.settings_sel)
+            .unwrap_or(0);
+        self.settings_sel = rows[current.saturating_add_signed(delta).min(rows.len() - 1)];
+    }
+
     fn settings_action(&mut self, a: Action) {
         if self.edit.is_some() {
             match a {
                 Action::Backspace => {
                     if let Some((_, buf)) = self.edit.as_mut() {
-                        buf.pop();
+                        Self::backspace_text(buf, &mut self.edit_cursor);
                     }
                 }
                 Action::Insert(c) => {
-                    if let Some((row, buf)) = self.edit.as_mut()
-                        && buf.len() + c.len_utf8()
-                            <= if matches!(*row, ROW_DOWNLOAD | ROW_AVATAR | ROW_CLIPBOARD) {
-                                4096
-                            } else {
-                                64
-                            }
-                    {
-                        buf.push(c);
+                    let mut encoded = [0; 4];
+                    let value = c.encode_utf8(&mut encoded);
+                    if let Some((row, buf)) = self.edit.as_mut() {
+                        let max_len = if matches!(*row, ROW_DOWNLOAD | ROW_AVATAR | ROW_CLIPBOARD) {
+                            4096
+                        } else {
+                            64
+                        };
+                        Self::insert_text(buf, &mut self.edit_cursor, value, max_len);
                     }
                 }
                 Action::Paste(s) => {
-                    if let Some((row, buf)) = self.edit.as_mut()
-                        && buf.len() + s.len()
-                            <= if matches!(*row, ROW_DOWNLOAD | ROW_AVATAR | ROW_CLIPBOARD) {
-                                4096
-                            } else {
-                                64
-                            }
-                    {
-                        buf.push_str(&s);
+                    if let Some((row, buf)) = self.edit.as_mut() {
+                        let max_len = if matches!(*row, ROW_DOWNLOAD | ROW_AVATAR | ROW_CLIPBOARD) {
+                            4096
+                        } else {
+                            64
+                        };
+                        Self::insert_text(buf, &mut self.edit_cursor, &s, max_len);
+                    }
+                }
+                a
+                @ (Action::Left | Action::Right | Action::Home | Action::End | Action::Delete) => {
+                    if let Some((_, buf)) = self.edit.as_mut() {
+                        Self::edit_text(buf, &mut self.edit_cursor, a);
                     }
                 }
                 Action::Confirm => self.commit_edit(),
@@ -1693,17 +1868,13 @@ impl App {
             return;
         }
         match a {
-            Action::Up => self.settings_sel = self.settings_sel.saturating_sub(1),
+            Action::Up => self.settings_move(-1),
             Action::Click(Pane::Side, index) => {
                 self.settings_sel = index.min(SETTINGS_ROWS - 1);
                 self.settings_toggle();
             }
-            Action::Scroll(_, delta) => {
-                self.settings_sel = (self.settings_sel as i16 + delta)
-                    .clamp(0, (SETTINGS_ROWS - 1) as i16)
-                    as usize;
-            }
-            Action::Down => self.settings_sel = (self.settings_sel + 1).min(SETTINGS_ROWS - 1),
+            Action::Scroll(_, delta) => self.settings_move(delta as isize),
+            Action::Down => self.settings_move(1),
             Action::Left => self.settings_adjust(-5),
             Action::Right => self.settings_adjust(5),
             Action::Confirm => self.settings_toggle(),
@@ -1806,6 +1977,7 @@ impl App {
                     ROW_CLIPBOARD => self.cfg.clipboard_dir.clone(),
                     _ => self.cfg.server_addr.clone(),
                 };
+                self.edit_cursor = val.len();
                 self.edit = Some((self.settings_sel, val));
             }
             ROW_GAIN_IN | ROW_GAIN_PEER | ROW_VAD => {}
@@ -2444,6 +2616,7 @@ mod tests {
         let mut app = App::for_test(Config::default());
         app.screen = Screen::Connect;
         app.conn_input = "адрес123".into();
+        app.conn_cursor = app.conn_input.len();
         for _ in 0..3 {
             key(
                 &mut app,
@@ -2455,6 +2628,7 @@ mod tests {
         assert_eq!(app.conn_input, "адрес");
         app.open_settings();
         app.edit = Some((ROW_NAME, "Имя123".into()));
+        app.edit_cursor = app.edit.as_ref().unwrap().1.len();
         for _ in 0..3 {
             key(
                 &mut app,
@@ -2464,6 +2638,105 @@ mod tests {
             );
         }
         assert_eq!(app.edit.as_ref().unwrap().1, "Имя");
+    }
+
+    #[test]
+    fn every_text_field_edits_at_a_unicode_cursor() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Connect;
+        app.on_action(Action::Paste("А🙂界z".into()));
+        app.on_action(Action::Left);
+        app.on_action(Action::Left);
+        app.on_action(Action::Insert(':'));
+        assert_eq!(app.conn_input, "А🙂:界z");
+        app.on_action(Action::Right);
+        app.on_action(Action::Backspace);
+        app.on_action(Action::Delete);
+        assert_eq!(app.conn_input, "А🙂:");
+
+        app.screen = Screen::Call;
+        app.on_action(Action::SendFile);
+        app.on_action(Action::Paste("/tmp/А🙂界z".into()));
+        app.on_action(Action::Left);
+        app.on_action(Action::Left);
+        app.on_action(Action::Insert(':'));
+        assert_eq!(app.file_input.as_deref(), Some("/tmp/А🙂:界z"));
+        app.on_action(Action::Home);
+        app.on_action(Action::Delete);
+        assert_eq!(app.file_input.as_deref(), Some("tmp/А🙂:界z"));
+        app.on_action(Action::End);
+        app.on_action(Action::Backspace);
+        assert_eq!(app.file_input.as_deref(), Some("tmp/А🙂:界"));
+        app.on_action(Action::Cancel);
+
+        app.open_settings();
+        app.settings_sel = ROW_NAME;
+        app.settings_toggle();
+        app.on_action(Action::Home);
+        app.on_action(Action::Paste("А🙂".into()));
+        app.on_action(Action::Left);
+        app.on_action(Action::Insert(':'));
+        assert_eq!(app.edit.as_ref().unwrap().1, "А:🙂user");
+        app.on_action(Action::Right);
+        app.on_action(Action::Delete);
+        assert_eq!(app.edit.as_ref().unwrap().1, "А:🙂ser");
+    }
+
+    #[test]
+    fn recent_rooms_are_deduplicated_and_restore_the_connection_draft() {
+        let mut app = App::for_test(Config::default());
+        for (room, server) in [
+            ("AX3P", "one:51900"),
+            ("K7T2", "two:51900"),
+            ("AX3P", "ONE:51900"),
+        ] {
+            app.handle_net(NetEvent::GroupEntered {
+                room: room.into(),
+                server: server.into(),
+            });
+        }
+        assert_eq!(app.recent_rooms, ["AX3P@ONE:51900", "K7T2@two:51900"]);
+        app.screen = Screen::Connect;
+        app.focus = Focus::Input;
+        app.conn_input = "черновик".into();
+        app.conn_cursor = app.conn_input.len();
+        app.on_action(Action::Up);
+        assert_eq!(app.conn_input, "AX3P@ONE:51900");
+        app.on_action(Action::Up);
+        assert_eq!(app.conn_input, "K7T2@two:51900");
+        app.on_action(Action::Down);
+        assert_eq!(app.conn_input, "AX3P@ONE:51900");
+        app.on_action(Action::Down);
+        assert_eq!(app.conn_input, "черновик");
+        assert_eq!(app.conn_history, None);
+        app.on_action(Action::Click(Pane::Main, 1));
+        assert_eq!(app.conn_input, "K7T2@two:51900");
+        app.on_action(Action::Insert('!'));
+        assert_eq!(app.conn_history, None);
+        assert_eq!(app.conn_input, "K7T2@two:51900!");
+    }
+
+    #[test]
+    fn settings_navigation_follows_sections_and_covers_every_row() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Settings;
+        app.settings_sel = ROW_NAME;
+        app.on_action(Action::Down);
+        assert_eq!(app.settings_sel, ROW_AVATAR);
+        app.settings_sel = ROW_AVATAR_CLEAR;
+        app.on_action(Action::Down);
+        assert_eq!(app.settings_sel, ROW_SERVER);
+        app.on_action(Action::Up);
+        assert_eq!(app.settings_sel, ROW_AVATAR_CLEAR);
+        app.settings_sel = ROW_AUTO_UPDATE;
+        app.on_action(Action::Down);
+        assert_eq!(app.settings_sel, ROW_AUTO_UPDATE);
+        let mut rows: Vec<usize> = SETTINGS_SECTIONS
+            .iter()
+            .flat_map(|(_, rows)| rows.iter().copied())
+            .collect();
+        rows.sort_unstable();
+        assert_eq!(rows, (0..SETTINGS_ROWS).collect::<Vec<_>>());
     }
 
     #[test]

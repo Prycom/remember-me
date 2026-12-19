@@ -4,6 +4,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[cfg(not(test))]
 pub fn logs_directory() -> PathBuf {
     let base = if cfg!(windows) {
         std::env::var_os("LOCALAPPDATA")
@@ -16,6 +17,50 @@ pub fn logs_directory() -> PathBuf {
             .unwrap_or_else(|| crate::config::home_directory().join(".local/state"))
     };
     base.join("remember-me/logs")
+}
+
+#[cfg(test)]
+pub fn logs_directory() -> PathBuf {
+    crate::config::test_storage_directory().join("logs")
+}
+
+pub fn recent_rooms_path() -> PathBuf {
+    logs_directory().join("rooms.log")
+}
+
+pub fn load_recent_rooms(path: &Path) -> Vec<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .into_iter()
+        .flat_map(|body| {
+            body.lines()
+                .map(str::trim)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+        })
+        .filter(|room| !room.is_empty() && !room.chars().any(char::is_control))
+        .take(20)
+        .collect()
+}
+
+pub fn save_recent_rooms(path: &Path, rooms: &[String]) -> io::Result<()> {
+    let directory = path
+        .parent()
+        .ok_or_else(|| io::Error::other("нет папки истории комнат"))?;
+    private_directory(directory)?;
+    let mut options = std::fs::OpenOptions::new();
+    options.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options.open(path)?;
+    let mut body = rooms.join("\n");
+    if !body.is_empty() {
+        body.push('\n');
+    }
+    io::Write::write_all(&mut file, body.as_bytes())
 }
 
 pub fn private_directory(path: &Path) -> io::Result<()> {
@@ -159,5 +204,19 @@ mod tests {
             std::fs::read_to_string(logs.join("chat-peer.log")).unwrap(),
             "another history"
         );
+    }
+
+    #[test]
+    fn recent_rooms_roundtrip_and_ignore_malformed_lines() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("state/logs/rooms.log");
+        let rooms = vec![
+            "AX3P@relay.example:51900".to_string(),
+            "K7T2@127.0.0.1:51900".to_string(),
+        ];
+        save_recent_rooms(&path, &rooms).unwrap();
+        assert_eq!(load_recent_rooms(&path), rooms);
+        std::fs::write(&path, "AX3P@relay:51900\n\ninvalid\ncontrol\x07\n").unwrap();
+        assert_eq!(load_recent_rooms(&path), ["AX3P@relay:51900", "invalid"]);
     }
 }

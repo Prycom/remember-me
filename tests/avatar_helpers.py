@@ -24,7 +24,7 @@ def choose(client, root, who, path):
     before = tomllib.loads(config.read_text())
     client.key('\x1bOQ')  # F2
     time.sleep(0.12)
-    client.key('\x1b[A' * 24 + '\x1b[B' * 16 + '\r')
+    client.key('\x1b[A' * 24 + '\x1b[B' * 1 + '\r')
     time.sleep(0.12)
     client.key('\x7f' * len(before.get('avatar_file', '')))
     client.key('\x1b[200~' + str(path) + '\x1b[201~\r')
@@ -52,7 +52,7 @@ def choose(client, root, who, path):
 def clear(client):
     client.key('\x1bOQ')
     time.sleep(0.12)
-    client.key('\x1b[A' * 24 + '\x1b[B' * 18 + '\r' + '\x1b[A' * 24 + '\x1b')
+    client.key('\x1b[A' * 24 + '\x1b[B' * 5 + '\r' + '\x1b[A' * 24 + '\x1b')
     time.sleep(0.15)
 
 
@@ -66,7 +66,7 @@ def resolution(client, root, who, size):
     steps = min(delta, len(sizes)-delta)
     client.key('\x1bOQ')
     time.sleep(0.12)
-    client.key('\x1b[A' * 24 + '\x1b[B' * 19)
+    client.key('\x1b[A' * 24 + '\x1b[B' * 3)
     for _ in range(steps):
         client.key(direction)
         time.sleep(0.4)  # background resize, including on a slow debug build

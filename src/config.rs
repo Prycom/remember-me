@@ -111,6 +111,14 @@ pub fn home_directory() -> PathBuf {
         .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
 }
 
+#[cfg(test)]
+pub(crate) fn test_storage_directory() -> PathBuf {
+    std::thread_local! {
+        static DIRECTORY: tempfile::TempDir = tempfile::tempdir().unwrap();
+    }
+    DIRECTORY.with(|directory| directory.path().to_path_buf())
+}
+
 pub fn expand_path(value: &str) -> PathBuf {
     let value = value.trim();
     let value = value
@@ -171,6 +179,7 @@ impl Config {
         }
         home_directory().join("Downloads")
     }
+    #[cfg(not(test))]
     pub fn path() -> PathBuf {
         let dir = std::env::var(if cfg!(windows) {
             "APPDATA"
@@ -187,6 +196,11 @@ impl Config {
         })
         .unwrap_or_else(|| PathBuf::from("."));
         dir.join("remember-me").join("config.toml")
+    }
+
+    #[cfg(test)]
+    pub fn path() -> PathBuf {
+        test_storage_directory().join("config.toml")
     }
 
     pub fn load() -> Config {

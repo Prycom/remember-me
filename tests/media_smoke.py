@@ -89,7 +89,7 @@ def main():
             time.sleep(1.5);deleted=len(b.graphics_deletions);b.key('\x1b')
             wait(lambda:len(b.graphics_deletions)>deleted,'closing GIF did not release terminal image IDs')
             time.sleep(.2)
-            b.key('\x1bOQ');time.sleep(.2);b.key('\x1b[A'*26+'\x1b[B'*4+'\r')
+            b.key('\x1bOQ');time.sleep(.2);b.key('\x1b[A'*26+'\x1b[B'*12+'\r')
             time.sleep(.2);b.key('\x1b');time.sleep(.2)
             b.key('\x1b[F\r');time.sleep(.3);b.key(' ')
             measure(root,names['b','mic'],names['a','out'],sound,True,'PTT space still transmits inside GIF preview')

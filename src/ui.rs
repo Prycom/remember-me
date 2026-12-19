@@ -195,7 +195,7 @@ fn footer(app: &App, f: &mut Frame, ui: &mut Ui, area: Rect) {
 fn footer_hint(app: &App) -> &'static str {
     match app.screen {
         Screen::Home => "↑↓ выбор · ⏎ открыть",
-        Screen::Connect => "⏎ позвонить · esc назад",
+        Screen::Connect => "←→ курсор · ↑↓ комнаты · ⏎ позвонить · esc назад",
         Screen::HostWait => "↑↓ выбор · ⏎/y копировать · s настройки · esc отменить",
         Screen::Incoming => "⏎ принять · esc отклонить",
         Screen::Settings => "↑↓ поле · ←→ значение · ⏎ изменить · esc назад",
@@ -406,18 +406,32 @@ fn render_home(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
 // ── CONNECT ────────────────────────────────────────────────────────────────
 
 fn render_connect(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
-    let area = centered_rect(body, 64, 9);
+    let history_count = app.recent_rooms.len().min(5);
+    let extra = if history_count == 0 {
+        0
+    } else {
+        history_count as u16 + 2
+    };
+    let area = centered_rect(body, 72, 9 + extra);
     f.render_widget(Clear, area);
     let block = Block::bordered().title(" Позвонить ".bold());
     let inner = block.inner(area);
     f.render_widget(block, area);
-    let lines = vec![
+    let (visible, cursor) = call::input_window(
+        &app.conn_input,
+        app.conn_cursor,
+        inner.width.saturating_sub(3) as usize,
+    );
+    let mut lines = vec![
         Line::from(Span::styled(
-            "Адрес собеседника (ip:порт) или код@ip:порт:",
+            "Адрес, КОД@адрес или КОД (сервер из настроек):",
             dim(),
         )),
-        Line::from(Span::styled(format!("> {}▏", app.conn_input), strong())),
-        Line::from(Span::styled("192.168.0.112:51500 или КОД@ip:порт", dim())),
+        Line::from(Span::styled(format!("> {visible}"), strong())),
+        Line::from(Span::styled(
+            "192.168.0.112:51500 · КОД@ip:порт · КОД",
+            dim(),
+        )),
         Line::from(""),
         Line::from(vec![
             Span::styled("[ Позвонить ]", accent()),
@@ -425,7 +439,43 @@ fn render_connect(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
             Span::styled("[ Назад ]", accent()),
         ]),
     ];
+    let history_start = if history_count == 0 {
+        0
+    } else {
+        app.conn_history.map_or(0, |selected| {
+            selected
+                .saturating_sub(history_count - 1)
+                .min(app.recent_rooms.len() - history_count)
+        })
+    };
+    if history_count > 0 {
+        lines.push(Line::from(""));
+        lines.push(Line::from(Span::styled(
+            "Недавние комнаты · ↑/↓ выбор",
+            dim(),
+        )));
+        for (index, target) in app
+            .recent_rooms
+            .iter()
+            .enumerate()
+            .skip(history_start)
+            .take(history_count)
+        {
+            let selected = app.conn_history == Some(index);
+            lines.push(Line::from(vec![
+                if selected {
+                    Span::styled("▸ ", accent().bold())
+                } else {
+                    Span::raw("  ")
+                },
+                Span::styled(target.clone(), value_style(selected)),
+            ]));
+        }
+    }
     f.render_widget(Paragraph::new(lines), inner);
+    if inner.height > 1 && inner.width > 2 {
+        f.set_cursor_position((inner.x + 2 + cursor, inner.y + 1));
+    }
     if inner.height >= 5 {
         ui.push(
             Rect {
@@ -455,6 +505,18 @@ fn render_connect(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
             },
             Action::Cancel,
         );
+    }
+    if inner.height >= 7 {
+        for offset in 0..history_count {
+            let y = inner.y + 7 + offset as u16;
+            if y >= inner.y + inner.height {
+                break;
+            }
+            ui.push(
+                Rect::new(inner.x, y, inner.width, 1),
+                Action::Click(Pane::Main, history_start + offset),
+            );
+        }
     }
     ui.push_pane(body, Pane::Side);
 }
@@ -758,35 +820,12 @@ fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
             cfg.clipboard_dir.clone()
         },
     ));
-    let mut lines = Vec::new();
-    for (i, (label, val)) in rows.iter().enumerate() {
-        let cursor = if i == app.settings_sel && app.edit.is_none() {
-            Span::styled("▸ ", accent().bold())
-        } else {
-            Span::raw("  ")
-        };
-        let val = if let Some((row, buf)) = &app.edit {
-            if *row == i {
-                format!("{buf}▏")
-            } else {
-                val.clone()
-            }
-        } else {
-            val.clone()
-        };
-        let val_style = if i == app.settings_sel {
-            strong()
-        } else {
-            Style::new()
-        };
-        lines.push(Line::from(vec![
-            cursor,
-            Span::raw(label.clone()),
-            Span::raw("  "),
-            Span::styled(val, val_style),
-        ]));
-    }
-    let mut area = centered_rect(body, 86, rows.len() as u16 + 8);
+    let content_lines = crate::app::SETTINGS_SECTIONS
+        .iter()
+        .map(|(_, section)| section.len() + 1)
+        .sum::<usize>()
+        + crate::app::SETTINGS_SECTIONS.len().saturating_sub(1);
+    let mut area = centered_rect(body, 86, content_lines as u16 + 8);
     area.height = area.height.min(body.height);
     area.y = body.y + (body.height.saturating_sub(area.height)) / 2;
     let title = if app.session_screen() == Screen::Call {
@@ -804,6 +843,57 @@ fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
         Constraint::Length(3),
     ])
     .split(inner);
+    let mut lines = Vec::new();
+    let mut line_rows = Vec::new();
+    let mut selected_line = 0;
+    let mut edit_position = None;
+    for (section_index, (title, section)) in crate::app::SETTINGS_SECTIONS.iter().enumerate() {
+        if section_index > 0 {
+            lines.push(Line::from(""));
+            line_rows.push(None);
+        }
+        lines.push(Line::from(Span::styled(*title, accent().bold())));
+        line_rows.push(None);
+        for &i in *section {
+            let (label, val) = &rows[i];
+            let marker = if i == app.settings_sel && app.edit.is_none() {
+                Span::styled("▸ ", accent().bold())
+            } else {
+                Span::raw("  ")
+            };
+            let prefix_width = 2 + unicode_width::UnicodeWidthStr::width(label.as_str()) as u16 + 2;
+            let val = if let Some((row, buf)) = &app.edit {
+                if *row == i {
+                    let (visible, cursor) = call::input_window(
+                        buf,
+                        app.edit_cursor,
+                        parts[1].width.saturating_sub(prefix_width) as usize,
+                    );
+                    edit_position = Some((lines.len(), prefix_width + cursor));
+                    visible
+                } else {
+                    val.clone()
+                }
+            } else {
+                val.clone()
+            };
+            let val_style = if i == app.settings_sel {
+                strong()
+            } else {
+                Style::new()
+            };
+            if i == app.settings_sel {
+                selected_line = lines.len();
+            }
+            lines.push(Line::from(vec![
+                marker,
+                Span::raw(label.clone()),
+                Span::raw("  "),
+                Span::styled(val, val_style),
+            ]));
+            line_rows.push(Some(i));
+        }
+    }
     let meter = Line::from(Span::styled(
         format!(
             "Микрофон: {}% · VOX: {}{}",
@@ -818,16 +908,22 @@ fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
         if p.input_clipping() { bad() } else { dim() },
     ));
     f.render_widget(Paragraph::new(meter), parts[0]);
-    let scroll = (app.settings_sel + 1).saturating_sub(parts[1].height as usize);
+    let scroll = (selected_line + 1).saturating_sub(parts[1].height as usize);
     f.render_widget(Paragraph::new(lines).scroll((scroll as u16, 0)), parts[1]);
     for y in 0..parts[1].height {
-        let index = scroll + y as usize;
-        if index < crate::app::SETTINGS_ROWS {
+        if let Some(Some(row)) = line_rows.get(scroll + y as usize) {
             ui.push(
                 Rect::new(parts[1].x, parts[1].y + y, parts[1].width, 1),
-                Action::Click(Pane::Side, index),
+                Action::Click(Pane::Side, *row),
             );
         }
+    }
+    if let Some((line, x)) = edit_position
+        && line >= scroll
+        && line < scroll + parts[1].height as usize
+        && x < parts[1].width
+    {
+        f.set_cursor_position((parts[1].x + x, parts[1].y + (line - scroll) as u16));
     }
     let help = match app.settings_sel {
         crate::app::ROW_AVATAR => "Enter: PNG/JPEG/WebP/GIF, путь или ~/ · пусто = узор по нику",
@@ -969,7 +1065,11 @@ fn overlays(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
                     "h  слушать · c  позвонить",
                     "s  настройки · q  выход",
                 ],
-                Screen::Connect => &["⏎  позвонить", "esc  назад"],
+                Screen::Connect => &[
+                    "←→  курсор · Home/End · Delete",
+                    "↑↓  недавние комнаты",
+                    "⏎  позвонить · esc  назад",
+                ],
                 Screen::HostWait => &[
                     "↑↓  выбор",
                     "⏎ / y  копировать",
@@ -1084,26 +1184,26 @@ fn file_prompt(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
     let inner = block.inner(area);
     f.render_widget(block, area);
     let path = app.file_input.as_deref().unwrap_or_default();
-    let visible: String = path
-        .chars()
-        .rev()
-        .take(inner.width.saturating_sub(3) as usize)
-        .collect::<String>()
-        .chars()
-        .rev()
-        .collect();
+    let (visible, cursor) = call::input_window(
+        path,
+        app.file_input_cursor,
+        inner.width.saturating_sub(3) as usize,
+    );
     f.render_widget(
         Paragraph::new(vec![
             Line::from(Span::styled(
                 "Путь к файлу или PNG из буфера · ~/ поддерживается",
                 dim(),
             )),
-            Line::from(format!("> {visible}▏")),
+            Line::from(format!("> {visible}")),
             Line::from(""),
             Line::from("[ Отправить ]  [ Отмена ]"),
         ]),
         inner,
     );
+    if inner.height > 1 && inner.width > 2 {
+        f.set_cursor_position((inner.x + 2 + cursor, inner.y + 1));
+    }
     if inner.height >= 4 {
         ui.push(
             Rect::new(inner.x, inner.y + 3, 13.min(inner.width), 1),
@@ -1434,14 +1534,23 @@ mod tests {
     }
 
     #[test]
-    fn connect_registers_call_and_back_buttons() {
+    fn connect_registers_buttons_short_codes_and_recent_rooms() {
         let mut app = app();
         app.screen = Screen::Connect;
+        app.recent_rooms = vec![
+            "AX3P@relay.example:51900".into(),
+            "K7T2@127.0.0.1:51900".into(),
+        ];
+        app.conn_history = Some(1);
         let (screen, ui) = draw_ui(&app, 100, 30);
+        assert!(screen.contains("КОД (сервер из настроек)"));
+        assert!(screen.contains("Недавние комнаты"));
         let (x, y) = pos(&screen, "[ Позвонить ]");
         assert_eq!(ui.hit(x, y), Some(Action::Confirm));
         let (x, y) = pos(&screen, "[ Назад ]");
         assert_eq!(ui.hit(x, y), Some(Action::Cancel));
+        let (x, y) = pos(&screen, "K7T2@127.0.0.1:51900");
+        assert_eq!(ui.hit(x, y), Some(Action::Click(Pane::Main, 1)));
     }
 
     #[test]
@@ -1507,8 +1616,42 @@ mod tests {
         app.screen = Screen::Settings;
         let screen = draw(&app, 80);
         assert!(screen.contains("имя  Лексей"));
-        assert!(screen.contains("автогромкость речи"));
+        assert!(screen.contains("Профиль и аватарка"));
         assert!(app.edit.is_none());
+    }
+
+    #[test]
+    fn settings_have_semantic_sections_and_keep_selected_rows_visible() {
+        let mut app = app();
+        app.screen = Screen::Settings;
+        let (screen, _) = draw_ui(&app, 100, 50);
+        let sections = [
+            "Профиль и аватарка",
+            "Подключение",
+            "Микрофон и звук",
+            "Файлы и просмотр",
+            "Обновления",
+        ];
+        for section in sections {
+            assert!(screen.contains(section), "missing section {section}");
+        }
+        let profile = pos(&screen, "Профиль и аватарка");
+        let connection = pos(&screen, "Подключение");
+        let audio = pos(&screen, "Микрофон и звук");
+        let files = pos(&screen, "Файлы и просмотр");
+        let updates = pos(&screen, "Обновления");
+        assert!(profile.1 < connection.1);
+        assert!(connection.1 < audio.1);
+        assert!(audio.1 < files.1);
+        assert!(files.1 < updates.1);
+        for height in [12, 24] {
+            app.settings_sel = crate::app::ROW_AUTO_UPDATE;
+            let screen = draw_ui(&app, 80, height).0;
+            assert!(screen.contains("▸ автообновление [F5]"));
+            app.settings_sel = crate::app::ROW_NAME;
+            let screen = draw_ui(&app, 80, height).0;
+            assert!(screen.contains("▸ имя  Лексей"));
+        }
     }
 
     #[test]

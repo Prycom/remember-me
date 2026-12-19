@@ -484,7 +484,7 @@ def scenario(binary, root, mode, relay_binary=None, drop_first_accept=False):
         custom.mkdir()
         joiner.key("\x1bOQ")
         time.sleep(0.15)
-        joiner.key("\x1b[B" * 14 + "\r")
+        joiner.key("\x1b[B" * 19 + "\r")
         time.sleep(0.15)
         joiner.key("\x7f" * len(str(root / "downloads_b")))
         joiner.key("\x1b[200~" + str(custom) + "\x1b[201~\r\x1b")
@@ -526,12 +526,12 @@ def scenario(binary, root, mode, relay_binary=None, drop_first_accept=False):
         host.key("iDraft:")
         host.key("\x1bOQ")  # F2, even while composing a message
         time.sleep(0.2)
-        host.key("\x1b[B" * 5 + "\x1b[D")  # VOX threshold 25 -> 20
+        host.key("\x1b[B" * 13 + "\x1b[D")  # VOX threshold 25 -> 20
         time.sleep(0.2)
         cfg_path = root / "a" / "remember-me" / "config.toml"
         assert tomllib.loads(cfg_path.read_text())["vad_threshold"] == 20
         measure(root, names["mic_a"], names["out_b"], short, True, "voice continues while editing VOX during call")
-        host.key("\x1b[B" * 7 + "\r")  # optional filter
+        host.key("\x1b[B" * 3 + "\r")  # optional filter
         time.sleep(0.2)
         assert tomllib.loads(cfg_path.read_text())["voice_filter"] is True
         measure(root, names["mic_a"], names["out_b"], short, True, "light voice filter enabled live")
