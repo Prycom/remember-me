@@ -85,11 +85,37 @@ fn main() {
         print!("{}", update::build_info());
         return;
     }
+    let log_path = storage::logs_directory().join("remember-me.log");
+    if let Err(error) = remember_me::logging::init(&log_path)
+        && std::env::var("RM_DEBUG").ok().as_deref() == Some("1")
+    {
+        eprintln!("[log] {error}");
+    }
+    let previous_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        remember_me::logging::error(
+            "panic",
+            format_args!("{}", remember_me::logging::escape(&info.to_string())),
+        );
+        remember_me::logging::flush();
+        previous_hook(info);
+    }));
+    remember_me::logging::info(
+        "app",
+        format_args!(
+            "start version={} build={} target={} pid={}",
+            env!("CARGO_PKG_VERSION"),
+            update::build(),
+            update::target(),
+            std::process::id()
+        ),
+    );
     if opts.update {
         match update::run() {
             Ok(Some(message)) => println!("{message}"),
             Ok(None) => println!("установлена актуальная сборка"),
             Err(error) => {
+                remember_me::logging::error("update", format_args!("{}", remember_me::logging::escape(&error)));
                 eprintln!("обновление: {error}");
                 std::process::exit(1);
             }
@@ -139,6 +165,7 @@ fn main() {
     let engine = match audio::start(&cfg, encoded_tx) {
         Ok(e) => e,
         Err(e) => {
+            remember_me::logging::error("audio", format_args!("open failed: {}", remember_me::logging::escape(&e)));
             eprintln!("аудио не открылось: {e}");
             std::process::exit(1);
         }
@@ -276,6 +303,9 @@ async fn run(
     app.stop_session();
     audio_pump.abort();
     if let Err(e) = res {
+        remember_me::logging::error("terminal", format_args!("{}", remember_me::logging::escape(&e.to_string())));
         eprintln!("терминал: {e}");
     }
+    remember_me::logging::info("app", format_args!("shutdown"));
+    remember_me::logging::flush();
 }

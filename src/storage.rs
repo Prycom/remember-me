@@ -63,6 +63,71 @@ pub fn save_recent_rooms(path: &Path, rooms: &[String]) -> io::Result<()> {
     io::Write::write_all(&mut file, body.as_bytes())
 }
 
+/// Long chat messages are persisted as private text files so the sender can
+/// reopen them from history after the call ends.
+pub fn message_files_directory() -> PathBuf {
+    logs_directory()
+        .parent()
+        .map(|base| base.join("attachments/messages"))
+        .unwrap_or_else(|| logs_directory().join("messages"))
+}
+
+const MESSAGE_FILES_KEEP: usize = 100;
+
+pub fn save_long_message(text: &str) -> io::Result<PathBuf> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let directory = message_files_directory();
+    private_directory(&directory)?;
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis();
+    for _ in 0..100 {
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let path = directory.join(format!("message-{stamp}-{sequence:04}.txt"));
+        let mut options = std::fs::OpenOptions::new();
+        options.create_new(true).write(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        match options.open(&path) {
+            Ok(mut file) => {
+                io::Write::write_all(&mut file, text.as_bytes())?;
+                io::Write::flush(&mut file)?;
+                prune_message_files(&directory);
+                return Ok(path);
+            }
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Err(io::Error::other("не удалось создать файл сообщения"))
+}
+
+fn prune_message_files(directory: &Path) {
+    let Ok(entries) = std::fs::read_dir(directory) else {
+        return;
+    };
+    let mut files: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter(|entry| {
+            entry.file_type().is_ok_and(|kind| kind.is_file())
+                && entry.file_name().to_string_lossy().starts_with("message-")
+                && entry.file_name().to_string_lossy().ends_with(".txt")
+        })
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    if files.len() > MESSAGE_FILES_KEEP {
+        for path in &files[..files.len() - MESSAGE_FILES_KEEP] {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
 pub fn private_directory(path: &Path) -> io::Result<()> {
     let mut builder = std::fs::DirBuilder::new();
     builder.recursive(true);

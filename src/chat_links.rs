@@ -19,10 +19,42 @@ pub struct Hit {
     pub area: Rect,
     pub index: usize,
 }
+
+/// Character-level selection inside one message. Offsets are UTF-8 byte
+/// boundaries in `ChatLine::text`; `anchor` stays fixed while `focus` moves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TextSelection {
+    pub message: usize,
+    pub anchor: usize,
+    pub focus: usize,
+}
+impl TextSelection {
+    pub fn range(&self) -> (usize, usize) {
+        if self.anchor <= self.focus {
+            (self.anchor, self.focus)
+        } else {
+            (self.focus, self.anchor)
+        }
+    }
+    pub fn is_empty(&self) -> bool {
+        self.anchor == self.focus
+    }
+}
+
+/// A displayed character cell mapped back to its byte range in the message.
+#[derive(Clone, Copy, Debug)]
+pub struct Glyph {
+    pub col: u16,
+    pub width: u16,
+    pub start: usize,
+    pub end: usize,
+}
+
 pub struct Row {
     pub line: Line<'static>,
     pub message: usize,
     pub hits: Vec<(u16, u16, usize)>,
+    pub glyphs: Vec<Glyph>,
 }
 pub struct Layout {
     pub rows: Vec<Row>,
@@ -34,6 +66,7 @@ pub struct LayoutCache {
     pub messages: usize,
     pub width: u16,
     pub selected: Option<usize>,
+    pub text_selection: Option<(usize, usize, usize)>,
     pub layout: Layout,
 }
 
@@ -91,7 +124,12 @@ pub fn valid_url(url: &str) -> bool {
             .any(|c| c.is_control() || c.is_whitespace() || "\\<>\"'`".contains(c))
 }
 
-pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout {
+pub fn layout(
+    chat: &[ChatLine],
+    width: u16,
+    selected: Option<usize>,
+    text_selection: Option<TextSelection>,
+) -> Layout {
     let mut result = Layout {
         rows: Vec::new(),
         targets: Vec::new(),
@@ -106,13 +144,15 @@ pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout 
         } else {
             format!("{}: ", message.name)
         };
-        let mut parts = vec![(
+        // (text, style, link target, byte offset of this part in message.text)
+        let mut parts: Vec<(String, Style, Option<usize>, Option<usize>)> = vec![(
             who,
             Style::new().fg(if message.mine {
                 Color::Cyan
             } else {
                 Color::Green
             }),
+            None,
             None,
         )];
         if let Some(file) = &message.attachment {
@@ -126,11 +166,16 @@ pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout 
                 result.targets.push(t);
                 i
             });
-            parts.push((file.label(), Style::new(), index));
+            parts.push((file.label(), Style::new(), index, None));
         } else {
             let mut cursor = 0;
             for (start, end) in urls(&message.text) {
-                parts.push((message.text[cursor..start].to_owned(), Style::new(), None));
+                parts.push((
+                    message.text[cursor..start].to_owned(),
+                    Style::new(),
+                    None,
+                    Some(cursor),
+                ));
                 let index = result.targets.len();
                 result
                     .targets
@@ -139,10 +184,16 @@ pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout 
                     message.text[start..end].to_owned(),
                     Style::new(),
                     Some(index),
+                    Some(start),
                 ));
                 cursor = end;
             }
-            parts.push((message.text[cursor..].to_owned(), Style::new(), None));
+            parts.push((
+                message.text[cursor..].to_owned(),
+                Style::new(),
+                None,
+                Some(cursor),
+            ));
             if message.mine {
                 parts.push((
                     match message.status {
@@ -154,6 +205,7 @@ pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout 
                     .to_owned(),
                     Style::new().fg(Color::DarkGray),
                     None,
+                    None,
                 ));
             }
         }
@@ -161,9 +213,10 @@ pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout 
             line: Line::default(),
             message: message_index,
             hits: Vec::new(),
+            glyphs: Vec::new(),
         };
         let mut column = 0u16;
-        for (text, style, target) in parts {
+        for (text, style, target, source) in parts {
             let style = if let Some(i) = target {
                 Style::new().fg(Color::Cyan).add_modifier(
                     Modifier::UNDERLINED
@@ -178,16 +231,54 @@ pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout 
             };
             let mut segment = String::new();
             let mut segment_start = column;
-            for c in text.chars() {
-                let c = if c.is_control() && c != '\n' { ' ' } else { c };
+            let mut segment_style = style;
+            let (sel_start, sel_end) = text_selection
+                .filter(|s| s.message == message_index)
+                .map_or((usize::MAX, usize::MAX), |s| s.range());
+            for (offset, raw) in text.char_indices() {
+                let c = if raw.is_control() && raw != '\n' {
+                    ' '
+                } else {
+                    raw
+                };
                 let cells = c.width().unwrap_or(0) as u16;
+                let start_byte = source.map(|base| base + offset);
+                let end_byte = source.map(|base| base + offset + raw.len_utf8());
+                let selected_char = start_byte.is_some_and(|start| {
+                    end_byte.is_some_and(|end| start < sel_end && end > sel_start)
+                });
+                let cell_style = if selected_char {
+                    style.bg(Color::Rgb(48, 72, 112))
+                } else {
+                    style
+                };
+                if cell_style != segment_style {
+                    push_segment(
+                        &mut row,
+                        &mut segment,
+                        segment_style,
+                        target,
+                        segment_start,
+                        column,
+                    );
+                    segment_start = column;
+                    segment_style = cell_style;
+                }
                 if c == '\n' || column + cells > width {
-                    push_segment(&mut row, &mut segment, style, target, segment_start, column);
+                    push_segment(
+                        &mut row,
+                        &mut segment,
+                        segment_style,
+                        target,
+                        segment_start,
+                        column,
+                    );
                     result.rows.push(row);
                     row = Row {
                         line: Line::default(),
                         message: message_index,
                         hits: Vec::new(),
+                        glyphs: Vec::new(),
                     };
                     column = 0;
                     segment_start = 0;
@@ -203,10 +294,27 @@ pub fn layout(chat: &[ChatLine], width: u16, selected: Option<usize>) -> Layout 
                         result.target_rows.push(result.rows.len());
                     }
                 }
+                if let (Some(start), Some(end)) = (start_byte, end_byte)
+                    && cells > 0
+                {
+                    row.glyphs.push(Glyph {
+                        col: column,
+                        width: cells,
+                        start,
+                        end,
+                    });
+                }
                 segment.push(c);
                 column += cells;
             }
-            push_segment(&mut row, &mut segment, style, target, segment_start, column);
+            push_segment(
+                &mut row,
+                &mut segment,
+                segment_style,
+                target,
+                segment_start,
+                column,
+            );
         }
         result.rows.push(row);
     }
@@ -296,12 +404,51 @@ mod tests {
             status: 3,
             attachment: None,
         }];
-        let layout = layout(&chat, 20, Some(0));
+        let layout = layout(&chat, 20, Some(0), None);
         assert_eq!(layout.targets.len(), 2);
         assert!(layout.rows.len() > 2);
         let hits: Vec<_> = layout.rows.iter().flat_map(|r| r.hits.iter()).collect();
         assert!(hits.iter().filter(|h| h.2 == 0).count() > 1);
         assert!(hits.iter().all(|h| h.0 + h.1 <= 20));
         assert!(layout.target_rows[1] > layout.target_rows[0]);
+    }
+
+    #[test]
+    fn glyphs_map_wrapped_unicode_text_back_to_source_offsets() {
+        let chat = vec![ChatLine {
+            mine: false,
+            name: "Бот".into(),
+            text: "Привет 🙂 мир".into(),
+            status: 3,
+            attachment: None,
+        }];
+        let wrapped = layout(&chat, 12, None, None);
+        let glyphs: Vec<_> = wrapped
+            .rows
+            .iter()
+            .flat_map(|row| row.glyphs.iter().map(move |g| (row.message, g.start, g.end)))
+            .collect();
+        assert!(glyphs.len() >= 10);
+        assert!(glyphs.iter().all(|(message, start, end)| {
+            *message == 0
+                && start < end
+                && *end <= chat[0].text.len()
+                && chat[0].text.is_char_boundary(*start)
+                && chat[0].text.is_char_boundary(*end)
+        }));
+        assert!(glyphs.iter().any(|(_, start, end)| &chat[0].text[*start..*end] == "🙂"));
+        let selected = TextSelection {
+            message: 0,
+            anchor: "Привет".len(),
+            focus: "Привет 🙂".len(),
+        };
+        let highlighted = layout(&chat, 12, None, Some(selected));
+        let selected_cells: Vec<_> = highlighted
+            .rows
+            .iter()
+            .flat_map(|row| row.line.spans.iter().map(|span| span.style))
+            .filter(|style| style.bg.is_some())
+            .collect();
+        assert!(!selected_cells.is_empty());
     }
 }

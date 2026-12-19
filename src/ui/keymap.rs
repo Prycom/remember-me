@@ -16,6 +16,16 @@ pub fn action_for(k: &KeyEvent, app: &App) -> Option<Action> {
         };
     }
 
+    if k.kind == KeyEventKind::Press
+        && k.modifiers
+            .contains(KeyModifiers::CONTROL | KeyModifiers::SHIFT)
+        && matches!(
+            k.code,
+            KeyCode::Char('c' | 'C' | 'с' | 'С')
+        )
+    {
+        return Some(Action::CopySelection);
+    }
     if k.modifiers.contains(KeyModifiers::CONTROL)
         && matches!(k.code, KeyCode::Char('c') | KeyCode::Char('C'))
     {
@@ -129,6 +139,31 @@ pub fn action_for(k: &KeyEvent, app: &App) -> Option<Action> {
             KeyCode::Down => Some(Action::Down),
             KeyCode::Enter => Some(Action::Confirm),
             KeyCode::Esc => Some(Action::Cancel),
+            _ => None,
+        };
+    }
+
+    if app.text_sel.is_some()
+        && app.screen == Screen::Call
+        && app.focus == Focus::Pane(Pane::Main)
+        && app.overlay.is_none()
+    {
+        return match k.code {
+            KeyCode::Left => Some(Action::Left),
+            KeyCode::Right => Some(Action::Right),
+            KeyCode::Up => Some(Action::Up),
+            KeyCode::Down => Some(Action::Down),
+            KeyCode::Home => Some(Action::Home),
+            KeyCode::End => Some(Action::End),
+            KeyCode::PageUp => Some(Action::PageUp),
+            KeyCode::PageDown => Some(Action::PageDown),
+            KeyCode::Esc => Some(Action::Cancel),
+            KeyCode::Char('c' | 'C' | 'с' | 'С') if k.kind == KeyEventKind::Press => {
+                Some(Action::CopySelection)
+            }
+            KeyCode::Char('v' | 'V') if k.kind == KeyEventKind::Press => {
+                Some(Action::TextSelect)
+            }
             _ => None,
         };
     }
@@ -253,9 +288,13 @@ fn screen_command(k: &KeyEvent, app: &App) -> Option<Action> {
                 Some(match code {
                     'O' => Action::DeviceCycle { input: false },
                     'I' => Action::DeviceCycle { input: true },
+                    _ if app.focus == Focus::Pane(Pane::Main) && matches!(c, 'v' | 'V') => {
+                        Action::TextSelect
+                    }
                     _ => match lower {
                         'y' if app.focus == Focus::Pane(Pane::Main) => Action::FileDecision(true),
                         'n' if app.focus == Focus::Pane(Pane::Main) => Action::FileDecision(false),
+                        'c' if app.focus == Focus::Pane(Pane::Main) => Action::CopyMessage,
                         'm' => Action::ToggleMute,
                         'd' => Action::ToggleDeaf,
                         's' => Action::OpenSettings,

@@ -114,7 +114,10 @@ pub async fn run_relay_with_options(port: u16, verbose: bool) -> Result<(), Stri
             reply[0] = OP_PROBE_REPLY;
             match socket.send_to(&reply, from).await {
                 Ok(_) => println!("UDP-проверка: запрос от {from}, ответ отправлен"),
-                Err(e) => eprintln!("UDP-проверка: отправить ответ к {from}: {e}"),
+                Err(e) => {
+                    crate::logging::warn("server", format_args!("probe reply to {from}: {e}"));
+                    eprintln!("UDP-проверка: отправить ответ к {from}: {e}")
+                }
             }
             continue;
         }
@@ -154,10 +157,16 @@ pub async fn run_relay_with_options(port: u16, verbose: bool) -> Result<(), Stri
                         members.join(", ")
                     );
                 }
-                Registration::Full => eprintln!(
-                    "комната {}: отказ для {from} — два места заняты",
-                    room_str(&code)
-                ),
+                Registration::Full => {
+                    crate::logging::warn(
+                        "server",
+                        format_args!("room {} full, rejected {from}", room_str(&code)),
+                    );
+                    eprintln!(
+                        "комната {}: отказ для {from} — два места заняты",
+                        room_str(&code)
+                    )
+                }
                 Registration::Refreshed => {}
             }
             continue;
@@ -177,6 +186,13 @@ pub async fn run_relay_with_options(port: u16, verbose: bool) -> Result<(), Stri
                 }
                 Err(e) => {
                     room.send_errors += 1;
+                    crate::logging::warn(
+                        "server",
+                        format_args!(
+                            "room {} send {kind} {from} -> {to} failed: {e}",
+                            room_str(&code)
+                        ),
+                    );
                     eprintln!(
                         "комната {}: ошибка отправки {kind} {from} → {to}: {e}",
                         room_str(&code)

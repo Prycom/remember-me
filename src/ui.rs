@@ -201,7 +201,12 @@ fn footer_hint(app: &App) -> &'static str {
         Screen::Settings => "↑↓ поле · ←→ значение · ⏎ изменить · esc назад",
         Screen::Call => match app.focus {
             Focus::Input => "←→ курсор · ⏎ отправить · esc назад",
-            Focus::Pane(Pane::Main) => "↑↓ история · Enter открыть · Y/N файл · i писать",
+            Focus::Pane(Pane::Main) if app.text_sel.is_some() => {
+                "стрелки выделение · Ctrl+Shift+C копировать · esc снять"
+            }
+            Focus::Pane(Pane::Main) => {
+                "↑↓ история · c копировать · v/мышь выделить · Y/N файл · i писать"
+            }
             Focus::Pane(Pane::Side) => "tab чат · m микро · d звук · u завершить",
         },
     }
@@ -749,7 +754,15 @@ fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
     rows.push((
         "шумоподавление".into(),
         if p.noise_suppression() {
-            "ВКЛ".into()
+            format!(
+                "ВКЛ · сила {}/3 ({})",
+                p.noise_aggressiveness(),
+                match p.noise_aggressiveness() {
+                    1 => "RNNoise",
+                    2 => "RNNoise+пост-фильтр",
+                    _ => "максимум",
+                }
+            )
         } else {
             "ВЫКЛ".into()
         },
@@ -949,7 +962,9 @@ fn render_settings(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
         crate::app::ROW_DOWNLOAD => "Enter: папка новых файлов · пусто = системная Downloads",
         crate::app::ROW_GAIN_IN => "←/→: усиление до шумодава и VOX · 100% = ×1, 200% = ×2",
         crate::app::ROW_VAD => "← выше чувствительность · → меньше фонового шума",
-        crate::app::ROW_DENOISE => "Enter: подавлять фон и клавиши · обработка на этом ПК",
+        crate::app::ROW_DENOISE => {
+            "Enter: вкл/выкл · ←→: сила 1–3 (2 — спектральный пост-фильтр, +10 мс)"
+        }
         crate::app::ROW_FILTER => "Enter: фильтр гула/шипения 80–8000 Гц, без нейросети",
         crate::app::ROW_NAME => "Enter: изменить ник · участники звонка увидят новое имя сразу",
         crate::app::ROW_PORT | crate::app::ROW_SERVER if app.session.is_some() => {
@@ -1087,6 +1102,8 @@ fn overlays(app: &App, f: &mut Frame, ui: &mut Ui, body: Rect) {
                     "s  настройки · u  завершить",
                     "a  автогромкость · [ ]  громкость микрофона",
                     "↑↓  сообщения · Ctrl+↑↓ громкость",
+                    "c  копировать сообщение · v / мышь  выделить текст",
+                    "Ctrl+Shift+C  копировать выделение · esc снять",
                     "shift+i / shift+o  устройство ввода / вывода",
                 ],
                 Screen::Settings => &["↑↓  поле", "←→  значение", "⏎  изменить", "esc  назад"],

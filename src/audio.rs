@@ -24,8 +24,15 @@ use opusic_sys::{
 /// RM_DEBUG=1 — трассировка звука в stderr (ошибки стримов cpal и т.п.).
 macro_rules! dbg_audio {
     ($($t:tt)*) => {
-        if std::env::var("RM_DEBUG").ok().as_deref() == Some("1") {
-            eprintln!("[audio] {}", format!($($t)*));
+        if remember_me::logging::debug_enabled() || remember_me::logging::debug_mirror() {
+            let message = format!($($t)*);
+            remember_me::logging::debug(
+                "audio",
+                format_args!("{}", remember_me::logging::escape(&message)),
+            );
+            if remember_me::logging::debug_mirror() {
+                eprintln!("[audio] {message}");
+            }
         }
     };
 }
@@ -247,6 +254,7 @@ pub struct AudioParams {
     auto_gain: Arc<AtomicBool>,
     voice_filter: Arc<AtomicBool>,
     noise_suppression: Arc<AtomicBool>,
+    noise_aggressiveness: Arc<AtomicU32>,
     input_clipping: Arc<AtomicBool>,
     /// уровень микрофона после gain, 0..100% (для индикатора на экране)
     in_level: Arc<AtomicU8>,
@@ -269,6 +277,7 @@ impl AudioParams {
             auto_gain: Arc::new(AtomicBool::new(true)),
             voice_filter: Arc::new(AtomicBool::new(false)),
             noise_suppression: Arc::new(AtomicBool::new(false)),
+            noise_aggressiveness: Arc::new(AtomicU32::new(1)),
             input_clipping: Arc::new(AtomicBool::new(false)),
             in_level: Arc::new(AtomicU8::new(0)),
             out_level: Arc::new(AtomicU8::new(0)),
@@ -312,6 +321,13 @@ impl AudioParams {
     }
     pub fn noise_suppression(&self) -> bool {
         self.noise_suppression.load(Ordering::Relaxed)
+    }
+    pub fn set_noise_aggressiveness(&self, v: u8) {
+        self.noise_aggressiveness
+            .store(v.clamp(1, 3) as u32, Ordering::Relaxed);
+    }
+    pub fn noise_aggressiveness(&self) -> u8 {
+        self.noise_aggressiveness.load(Ordering::Relaxed).clamp(1, 3) as u8
     }
     pub fn input_clipping(&self) -> bool {
         self.input_clipping.load(Ordering::Relaxed)
@@ -1063,6 +1079,7 @@ impl AudioEngine {
                 let mut enc = match Encoder::new() {
                     Ok(e) => e,
                     Err(e) => {
+                        remember_me::logging::error("audio", format_args!("opus encoder init: {e}"));
                         eprintln!("opus encoder: {e}");
                         return;
                     }
@@ -1135,6 +1152,7 @@ impl AudioEngine {
                         for sample in &mut frame {
                             *sample *= gain;
                         }
+                        denoiser.set_aggressiveness(params.noise_aggressiveness());
                         let denoised = denoiser
                             .process(&mut frame, params.noise_suppression())
                             .is_some();
@@ -1234,7 +1252,10 @@ impl AudioEngine {
                                         let _ = encoded_tx.send(bytes);
                                     }
                                 }
-                                Err(e) => eprintln!("opus encode: {e}"),
+                                Err(e) => {
+                                    remember_me::logging::warn("audio", format_args!("opus encode: {e}"));
+                                    eprintln!("opus encode: {e}")
+                                }
                             }
                         }
                     }
@@ -1265,6 +1286,7 @@ pub fn start(
     params.set_auto_gain(cfg.auto_gain);
     params.set_voice_filter(cfg.voice_filter);
     params.set_noise_suppression(cfg.noise_suppression);
+    params.set_noise_aggressiveness(cfg.noise_aggressiveness);
 
     let self_speaking = Arc::new(AtomicBool::new(false));
     let out = Arc::new(Mutex::new(OutFeed {
@@ -1330,9 +1352,26 @@ pub fn start(
     dbg_devices();
     // Подключаем устройства; при неудаче — на дефолтные, как Discord (device update).
     if let Err(e) = engine.rebuild_devices(&cfg.input_device, &cfg.output_device) {
+        remember_me::logging::warn(
+            "audio",
+            format_args!("configured devices failed: {}", remember_me::logging::escape(&e)),
+        );
         match engine.rebuild_devices("", "") {
-            Ok(()) => eprintln!("звук: использованы устройства по умолчанию ({e})"),
-            Err(e2) => return Err(format!("{e}; резерв тоже не удался: {e2}")),
+            Ok(()) => {
+                remember_me::logging::warn("audio", format_args!("using default audio devices"));
+                eprintln!("звук: использованы устройства по умолчанию ({e})");
+            }
+            Err(e2) => {
+                remember_me::logging::error(
+                    "audio",
+                    format_args!(
+                        "default devices failed: {}; initial: {}",
+                        remember_me::logging::escape(&e2),
+                        remember_me::logging::escape(&e)
+                    ),
+                );
+                return Err(format!("{e}; резерв тоже не удался: {e2}"));
+            }
         }
     }
     Ok(engine)

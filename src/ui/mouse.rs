@@ -11,6 +11,7 @@ pub struct Ui {
     pub native_avoid: Option<Rect>,
     hits: Vec<(Rect, Action)>,
     panes: Vec<(Rect, Pane)>,
+    selection: Option<Rect>,
 }
 
 impl Ui {
@@ -18,6 +19,7 @@ impl Ui {
         self.thumbnails.begin_frame();
         self.hits.clear();
         self.panes.clear();
+        self.selection = None;
     }
 
     pub fn push(&mut self, rect: Rect, action: Action) {
@@ -26,6 +28,10 @@ impl Ui {
 
     pub fn push_pane(&mut self, rect: Rect, pane: Pane) {
         self.panes.push((rect, pane));
+    }
+
+    pub fn push_selection(&mut self, rect: Rect) {
+        self.selection = Some(rect);
     }
 
     pub fn hit(&self, col: u16, row: u16) -> Option<Action> {
@@ -38,7 +44,23 @@ impl Ui {
 
     pub fn mouse(&self, m: MouseEvent) -> Option<Action> {
         match m.kind {
-            MouseEventKind::Down(MouseButton::Left) => self.hit(m.column, m.row),
+            MouseEventKind::Down(MouseButton::Left) => {
+                let hit = self.hit(m.column, m.row);
+                if self
+                    .selection
+                    .is_some_and(|rect| inside(rect, m.column, m.row))
+                    && matches!(hit, None | Some(Action::Click(Pane::Main, _)))
+                {
+                    return Some(Action::SelectStart(m.column, m.row));
+                }
+                hit
+            }
+            MouseEventKind::Drag(MouseButton::Left) if self.selection.is_some() => {
+                Some(Action::SelectDrag(m.column, m.row))
+            }
+            MouseEventKind::Up(MouseButton::Left) if self.selection.is_some() => {
+                Some(Action::SelectEnd)
+            }
             MouseEventKind::ScrollUp => self
                 .pane_at(m.column, m.row)
                 .map(|pane| Action::Scroll(pane, -3)),

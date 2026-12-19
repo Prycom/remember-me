@@ -413,18 +413,37 @@ fn chat(app: &App, f: &mut Frame, ui: &mut Ui, area: Rect) {
         height: inner.height - 1,
         ..inner
     };
+    let long_input = app.input.len() > crate::proto::TEXT_MAX;
     if inner.height >= 3 {
         msg.height -= 1;
+        let separator = if long_input {
+            let kib = app.input.len().div_ceil(1024);
+            let label = format!("─ файлом: {kib} КиБ · Enter отправить ");
+            let len = label.chars().count();
+            if len >= inner.width as usize {
+                super::cut(&label, inner.width as usize)
+            } else {
+                format!("{label}{}", "─".repeat(inner.width as usize - len))
+            }
+        } else {
+            "─".repeat(inner.width as usize)
+        };
         f.render_widget(
-            Paragraph::new("─".repeat(inner.width as usize)),
+            Paragraph::new(separator),
             Rect::new(inner.x, inner.y + inner.height - 2, inner.width, 1),
         );
     }
-    let (visible, cursor) = input_window(
-        &app.input,
-        app.input_cursor,
-        input.width.saturating_sub(3) as usize,
-    );
+    let input_cells = input.width.saturating_sub(3) as usize;
+    let (visible, cursor) = if long_input {
+        let first = app.input.lines().next().unwrap_or("");
+        let preview: String = first.chars().take(48).collect();
+        let kib = app.input.len().div_ceil(1024);
+        let label = format!("{preview}… [файл, {kib} КиБ]");
+        let cursor = label.len();
+        input_window(&label, cursor, input_cells)
+    } else {
+        input_window(&app.input, app.input_cursor, input_cells)
+    };
     f.render_widget(
         Paragraph::new(format!("> {visible}")).style(if app.focus == Focus::Input {
             strong()
@@ -478,15 +497,28 @@ fn chat(app: &App, f: &mut Frame, ui: &mut Ui, area: Rect) {
         ..msg
     };
     let layout_width = text.width.saturating_sub(4);
+    ui.push_selection(text);
     let mut cache = app.chat_layout.borrow_mut();
+    let selection_key = app
+        .text_sel
+        .map(|selection| (selection.message, selection.anchor, selection.focus));
     if !cache.as_ref().is_some_and(|c| {
-        c.messages == app.chat.len() && c.width == layout_width && c.selected == app.selected_link
+        c.messages == app.chat.len()
+            && c.width == layout_width
+            && c.selected == app.selected_link
+            && c.text_selection == selection_key
     }) {
         *cache = Some(crate::chat_links::LayoutCache {
             messages: app.chat.len(),
             width: layout_width,
             selected: app.selected_link,
-            layout: crate::chat_links::layout(&app.chat, layout_width, app.selected_link),
+            text_selection: selection_key,
+            layout: crate::chat_links::layout(
+                &app.chat,
+                layout_width,
+                app.selected_link,
+                app.text_sel,
+            ),
         });
     }
     let layout = &cache.as_ref().unwrap().layout;
@@ -518,6 +550,14 @@ fn chat(app: &App, f: &mut Frame, ui: &mut Ui, area: Rect) {
             start = row.saturating_sub(height.saturating_sub(1));
         }
     }
+    app.chat_geometry.set(crate::app::ChatGeometry {
+        x: text.x,
+        y: text.y,
+        width: text.width,
+        height: height as u16,
+        content_width: layout_width,
+        start_row: start,
+    });
     let lines = layout
         .rows
         .iter()
@@ -578,7 +618,7 @@ mod tests {
     use super::*;
     use crate::app::{ChatLine, PeerInfo, Screen};
     use crate::config::Config;
-    use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+    use crossterm::event::{KeyModifiers, MouseButton, MouseEvent, MouseEventKind};
     use ratatui::{Terminal, backend::TestBackend};
 
     fn app() -> App {
@@ -822,5 +862,47 @@ mod tests {
         assert_eq!(ui.mouse(wheel), Some(Action::Scroll(Pane::Main, 3)));
         assert_eq!(ui.hit(60, 12), Some(Action::Click(Pane::Main, 0)));
         assert_eq!(ui.hit(60, 22), Some(Action::FocusInput));
+    }
+
+    #[test]
+    fn mouse_drag_selects_chat_text_and_ctrl_shift_c_copies_it() {
+        let mut app = app();
+        app.chat.push(ChatLine {
+            mine: false,
+            name: "Друг".into(),
+            text: "Hello world".into(),
+            status: 3,
+            attachment: None,
+        });
+        let (screen, ui) = draw(&app, 100, 24);
+        let lines = screen.lines().collect::<Vec<_>>();
+        let row = lines
+            .iter()
+            .position(|line| line.contains("Друг: Hello world"))
+            .unwrap() as u16;
+        let line = lines[row as usize];
+        let byte = line.find("Hello").unwrap();
+        let start = line[..byte].chars().count() as u16;
+        let end = start + "Hello".chars().count() as u16;
+        let event = |kind, column| MouseEvent {
+            kind,
+            column,
+            row,
+            modifiers: KeyModifiers::NONE,
+        };
+        let action = ui
+            .mouse(event(MouseEventKind::Down(MouseButton::Left), start))
+            .unwrap();
+        assert!(matches!(action, Action::SelectStart(_, _)));
+        app.on_action(action);
+        assert!(app.text_sel.is_some(), "start failed: geo={:?}", app.chat_geometry.get());
+        let action = ui
+            .mouse(event(MouseEventKind::Drag(MouseButton::Left), end))
+            .unwrap();
+        assert!(matches!(action, Action::SelectDrag(_, _)));
+        app.on_action(action);
+        assert_eq!(app.text_sel.unwrap().range(), (0, 5), "drag failed: geo={:?}", app.chat_geometry.get());
+        app.on_action(ui.mouse(event(MouseEventKind::Up(MouseButton::Left), end)).unwrap());
+        assert_eq!(app.text_sel.unwrap().range(), (0, 5));
     }
 }

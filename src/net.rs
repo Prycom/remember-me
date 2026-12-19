@@ -115,7 +115,25 @@ pub struct Session {
     pub events: mpsc::UnboundedReceiver<NetEvent>,
     pub cmd_tx: mpsc::UnboundedSender<NetCmd>,
     pub killed: Arc<AtomicBool>,
-    handle: tokio::task::JoinHandle<()>,
+    handle: Option<tokio::task::JoinHandle<()>>,
+}
+
+#[cfg(test)]
+impl Session {
+    /// Detached channel pair for UI tests that inspect outgoing commands.
+    pub fn for_test() -> (Session, mpsc::UnboundedReceiver<NetCmd>) {
+        let (_events_tx, events) = mpsc::unbounded_channel();
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        (
+            Session {
+                events,
+                cmd_tx,
+                killed: Arc::new(AtomicBool::new(false)),
+                handle: None,
+            },
+            cmd_rx,
+        )
+    }
 }
 
 impl Session {
@@ -129,7 +147,9 @@ impl Session {
         self.killed.store(true, Ordering::Relaxed);
         // Drop the membership guard even when cancelling a pending dial.
         // Release the socket promptly so the same local port can be reused.
-        self.handle.abort();
+        if let Some(handle) = &self.handle {
+            handle.abort();
+        }
     }
 }
 
@@ -184,7 +204,7 @@ pub fn spawn(start: Start, engine: Arc<AudioEngine>) -> Session {
         events,
         cmd_tx,
         killed,
-        handle,
+        handle: Some(handle),
     }
 }
 
@@ -198,8 +218,15 @@ fn now_ms() -> u64 {
 /// RM_DEBUG=1 — трассировка сети в stderr.
 macro_rules! dbg_net {
     ($($t:tt)*) => {
-        if std::env::var("RM_DEBUG").ok().as_deref() == Some("1") {
-            eprintln!("[net] {}", format!($($t)*));
+        if remember_me::logging::debug_enabled() || remember_me::logging::debug_mirror() {
+            let message = format!($($t)*);
+            remember_me::logging::debug(
+                "net",
+                format_args!("{}", remember_me::logging::escape(&message)),
+            );
+            if remember_me::logging::debug_mirror() {
+                eprintln!("[net] {message}");
+            }
         }
     };
 }

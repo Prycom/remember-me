@@ -19,6 +19,8 @@ pub struct NoiseSuppressor {
     background_age: u16,
     activity: f32,
     reference: f32,
+    aggressiveness: u8,
+    post: Option<Box<PostFilter>>,
 }
 impl Default for NoiseSuppressor {
     fn default() -> Self {
@@ -37,12 +39,29 @@ impl Default for NoiseSuppressor {
             background_age: 0,
             activity: 0.0,
             reference: 0.0,
+            aggressiveness: 1,
+            post: None,
         }
     }
 }
 impl NoiseSuppressor {
     pub fn reset(&mut self) {
+        let aggressiveness = self.aggressiveness;
         *self = Self::default();
+        self.aggressiveness = aggressiveness;
+    }
+    #[cfg(test)]
+    pub fn aggressiveness(&self) -> u8 {
+        self.aggressiveness
+    }
+    /// 1 = RNNoise only (fastest), 2 = moderate spectral post-filter,
+    /// 3 = strong post-filter with lower dry mix. Resets filter state on change.
+    pub fn set_aggressiveness(&mut self, level: u8) {
+        let level = level.clamp(1, 3);
+        if level != self.aggressiveness {
+            self.aggressiveness = level;
+            self.post = None;
+        }
     }
     pub fn activity_level(&self) -> f32 {
         self.activity
@@ -197,14 +216,20 @@ impl NoiseSuppressor {
             reference_energy += raw * raw * 480.0;
             let activity_weight = if detected { 1.0 } else { 0.0 };
             activity_energy += raw * raw * activity_weight * activity_weight * 480.0;
+            let dry_base = match self.aggressiveness {
+                1 => 0.35,
+                2 => 0.25,
+                _ => 0.15,
+            };
             let target = if self.speech_hold > 0 {
                 // Keep the established cleaning during confident speech. Add
                 // protection only for an independently verified weak onset.
-                0.35 + 0.15 * tonal * retained * snr
+                dry_base + 0.15 * tonal * retained * snr
             } else {
                 0.0
             };
             let step = (target - self.dry_mix) / 480.0;
+            let post_speech = self.speech_hold > 0;
             for (i, (dst, wet)) in chunk.iter_mut().zip(output).enumerate() {
                 self.dry_mix += step;
                 let dry = self.dry_delay[i];
@@ -218,10 +243,136 @@ impl NoiseSuppressor {
                 *dst = wet * (1.0 - self.dry_mix) + dry * self.dry_mix;
             }
             self.dry_mix = target;
+            if self.aggressiveness >= 2 {
+                let post = self
+                    .post
+                    .get_or_insert_with(|| Box::new(PostFilter::default()));
+                post.process(chunk, self.aggressiveness, post_speech);
+            }
         }
         self.reference = (reference_energy / samples.len().max(1) as f32).sqrt();
         self.activity = (activity_energy / samples.len().max(1) as f32).sqrt();
         Some(probability)
+    }
+}
+
+/// Overlap-add STFT Wiener post-filter after RNNoise. 960-sample sqrt-Hann
+/// window, 480-sample hop, 1024-point FFT; adds 10 ms of latency when enabled
+/// at aggressiveness 2 or 3. Steady-state processing allocates nothing.
+struct PostFilter {
+    window: [f32; 960],
+    history: [f32; 480],
+    overlap: [f32; 480],
+    noise: [f32; 513],
+    prev_gain: [f32; 513],
+    initialized: bool,
+}
+impl Default for PostFilter {
+    fn default() -> Self {
+        let mut window = [0.0_f32; 960];
+        for (i, value) in window.iter_mut().enumerate() {
+            *value = (std::f32::consts::PI * (i as f32 + 0.5) / 960.0).sin();
+        }
+        Self {
+            window,
+            history: [0.0; 480],
+            overlap: [0.0; 480],
+            noise: [0.0; 513],
+            prev_gain: [1.0; 513],
+            initialized: false,
+        }
+    }
+}
+impl PostFilter {
+    fn process(&mut self, block: &mut [f32], level: u8, speech: bool) {
+        debug_assert_eq!(block.len(), 480);
+        let mut incoming = [0.0_f32; 480];
+        incoming.copy_from_slice(block);
+        let mut re = [0.0_f32; 1024];
+        let mut im = [0.0_f32; 1024];
+        for i in 0..480 {
+            re[i] = self.history[i] * self.window[i];
+            re[i + 480] = incoming[i] * self.window[i + 480];
+        }
+        fft(&mut re, &mut im, false);
+        let over = if level >= 3 { 2.0 } else { 1.25 };
+        let floor = if level >= 3 { 0.07 } else { 0.25 };
+        for k in 0..513 {
+            let power = re[k] * re[k] + im[k] * im[k] + 1e-12;
+            if !self.initialized {
+                // Start below the observed frame so a call that begins with
+                // speech is not immediately attenuated; background tracking
+                // catches up within a fraction of a second.
+                self.noise[k] = power * 0.15;
+            } else if !speech {
+                let rate = if power < self.noise[k] { 0.2 } else { 0.04 };
+                self.noise[k] += (power - self.noise[k]) * rate;
+            }
+            self.noise[k] = self.noise[k].max(1e-12);
+            let snr = power / self.noise[k];
+            let desired = ((snr - over) / snr).clamp(floor, 1.0);
+            let gain = (self.prev_gain[k] * 0.55 + desired * 0.45).clamp(floor, 1.0);
+            self.prev_gain[k] = gain;
+            re[k] *= gain;
+            im[k] *= gain;
+        }
+        self.initialized = true;
+        fft(&mut re, &mut im, true);
+        for i in 0..480 {
+            let out = self.overlap[i] + re[i] * self.window[i];
+            self.overlap[i] = re[i + 480] * self.window[i + 480];
+            block[i] = if out.is_finite() { out } else { 0.0 };
+        }
+        self.history = incoming;
+    }
+}
+
+fn fft(re: &mut [f32; 1024], im: &mut [f32; 1024], inverse: bool) {
+    let mut j = 0usize;
+    for i in 1..1024 {
+        let mut bit = 512usize;
+        while j & bit != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+            im.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= 1024 {
+        let angle = if inverse {
+            2.0 * std::f32::consts::PI
+        } else {
+            -2.0 * std::f32::consts::PI
+        } / len as f32;
+        let (wlen_re, wlen_im) = (angle.cos(), angle.sin());
+        let half = len / 2;
+        for start in (0..1024).step_by(len) {
+            let (mut w_re, mut w_im) = (1.0_f32, 0.0_f32);
+            for k in 0..half {
+                let a = start + k;
+                let b = a + half;
+                let t_re = w_re * re[b] - w_im * im[b];
+                let t_im = w_re * im[b] + w_im * re[b];
+                re[b] = re[a] - t_re;
+                im[b] = im[a] - t_im;
+                re[a] += t_re;
+                im[a] += t_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                w_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+            }
+        }
+        len <<= 1;
+    }
+    if inverse {
+        for i in 0..1024 {
+            re[i] /= 1024.0;
+            im[i] /= 1024.0;
+        }
     }
 }
 
@@ -450,6 +601,75 @@ pub(crate) mod tests {
         suppressor.process(&mut frame, false);
         assert_eq!(frame, original);
         assert!(suppressor.state.is_none());
+    }
+
+    #[test]
+    fn spectral_post_filter_levels_reduce_residual_noise_and_keep_clean_speech() {
+        for level in [2, 3] {
+            let mut suppressor = NoiseSuppressor::default();
+            suppressor.set_aggressiveness(level);
+            assert_eq!(suppressor.aggressiveness(), level);
+            let mut seed = 19;
+            let mut input_power = 0.0;
+            let mut output_power = 0.0;
+            for i in 0..260 {
+                let mut frame = noise_frame(&mut seed);
+                let before = rms(&frame);
+                suppressor.process(&mut frame, true);
+                assert!(frame.iter().all(|s| s.is_finite()));
+                if i >= 120 {
+                    input_power += before * before;
+                    output_power += rms(&frame).powi(2);
+                }
+            }
+            let reduction = 10.0 * (output_power / input_power).log10();
+            assert!(
+                reduction < -18.0,
+                "post-filter level {level} reduction only {reduction:.1} dB"
+            );
+            assert!(
+                suppressor.post.as_ref().is_some_and(|post| post.initialized),
+                "post-filter was not engaged for level {level}"
+            );
+            // Clean speech must survive the extra 10 ms STFT delay.
+            let speech = reference_speech();
+            let target = 0.01;
+            let original_rms = rms(&speech);
+            let input: Vec<_> = speech
+                .iter()
+                .map(|s| s * target / original_rms)
+                .collect();
+            let mut suppressor = NoiseSuppressor::default();
+            suppressor.set_aggressiveness(level);
+            let mut output = Vec::new();
+            for frame in input.chunks_exact(960) {
+                let mut frame = frame.to_vec();
+                suppressor.process(&mut frame, true);
+                output.extend(frame);
+            }
+            let delay = DenoiseState::FRAME_SIZE + 480;
+            let ratio = rms(&output[delay..]) / rms(&input[..input.len() - delay]);
+            assert!(
+                (0.7..1.15).contains(&ratio),
+                "level {level} clean speech ratio {ratio}"
+            );
+        }
+    }
+
+    #[test]
+    fn fft_roundtrip_is_exact_within_float_precision() {
+        let mut re = [0.0f32; 1024];
+        let mut im = [0.0f32; 1024];
+        let original: Vec<f32> = (0..1024)
+            .map(|i| ((i as f32) * 0.13).sin() + 0.4 * ((i as f32) * 0.31).cos())
+            .collect();
+        re.copy_from_slice(&original);
+        fft(&mut re, &mut im, false);
+        fft(&mut re, &mut im, true);
+        for (actual, expected) in re.iter().zip(&original) {
+            assert!((actual - expected).abs() < 1e-3, "{actual} vs {expected}");
+        }
+        assert!(im.iter().all(|v| v.abs() < 1e-3));
     }
 
     #[test]

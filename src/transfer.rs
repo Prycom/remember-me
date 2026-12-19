@@ -377,6 +377,15 @@ impl State {
         .await;
         match result {
             Ok(file) => {
+                remember_me::logging::info(
+                    "transfer",
+                    format_args!(
+                        "offer id={} name={} size={}",
+                        info.id,
+                        remember_me::logging::escape(&info.name),
+                        info.size
+                    ),
+                );
                 let _ = self.events.send(info.clone());
                 self.outgoing = Some(Outgoing {
                     info,
@@ -630,6 +639,15 @@ impl State {
                     .map_err(|e| format!("сохранение: {e}"))?;
                 f.info.path = Some(path);
                 f.info.status = TransferStatus::Complete;
+                remember_me::logging::info(
+                    "transfer",
+                    format_args!(
+                        "received id={} name={} size={}",
+                        f.info.id,
+                        remember_me::logging::escape(&f.info.name),
+                        f.info.size
+                    ),
+                );
                 let _ = self.events.send(f.info.clone());
                 self.completed.push_back((id, hash));
                 while self.completed.len() > 16 {
@@ -661,6 +679,15 @@ impl State {
                 {
                     f.info.done = f.info.size;
                     f.info.status = TransferStatus::Complete;
+                    remember_me::logging::info(
+                        "transfer",
+                        format_args!(
+                            "sent id={} name={} size={}",
+                            f.info.id,
+                            remember_me::logging::escape(&f.info.name),
+                            f.info.size
+                        ),
+                    );
                     let _ = self.events.send(f.info.clone());
                     self.outgoing = None;
                     return Ok(());
@@ -732,6 +759,10 @@ impl State {
         Ok(())
     }
     async fn fail(&mut self, id: u64, error: String, notify: bool) {
+        remember_me::logging::warn(
+            "transfer",
+            format_args!("id={id} failed: {}", remember_me::logging::escape(&error)),
+        );
         self.fail_as(id, error.clone(), notify, TransferStatus::Failed(error))
             .await;
     }

@@ -8,7 +8,7 @@
 //   Настройки сохраняются сразу  ↔  appSettings.set (см. config.rs)
 
 use crate::action::{Action, Focus, Overlay, Pane};
-use crate::chat_links::{Hit, OpenTarget};
+use crate::chat_links::{Hit, OpenTarget, TextSelection};
 use crate::transfer::{TransferStatus, TransferUpdate};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -68,6 +68,16 @@ pub struct ChatLine {
 pub struct DevPick {
     pub input: bool,
     pub idx: usize, // 0 = «(по умолчанию)»
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ChatGeometry {
+    pub x: u16,
+    pub y: u16,
+    pub width: u16,
+    pub height: u16,
+    pub content_width: u16,
+    pub start_row: usize,
 }
 
 /// настройки: стабильный идентификатор поля, не его позиция на экране
@@ -133,6 +143,8 @@ pub const SETTINGS_SECTIONS: &[(&str, &[usize])] = &[
 
 const PENDING_TIMEOUT: Duration = Duration::from_secs(8);
 pub const DIAL_MAX_TXT: &str = "60";
+/// Input buffer ceiling for long messages; larger payloads are sent as files.
+pub const LONG_TEXT_MAX: usize = 1024 * 1024;
 
 pub struct App {
     pub cfg: Config,
@@ -171,6 +183,9 @@ pub struct App {
     pub log: Vec<String>,
     pub chat_scroll: usize,
     pub chat_view_height: std::cell::Cell<usize>,
+    pub text_sel: Option<TextSelection>,
+    pub select_dragging: bool,
+    pub chat_geometry: std::cell::Cell<ChatGeometry>,
     pub file_input: Option<String>,
     pub file_input_cursor: usize,
     pub chat_hits: RefCell<Vec<Hit>>,
@@ -287,6 +302,9 @@ impl App {
             log: Vec::new(),
             chat_scroll: 0,
             chat_view_height: std::cell::Cell::new(0),
+            text_sel: None,
+            select_dragging: false,
+            chat_geometry: std::cell::Cell::new(ChatGeometry::default()),
             file_input: None,
             file_input_cursor: 0,
             chat_hits: RefCell::new(Vec::new()),
@@ -347,7 +365,13 @@ impl App {
                 Ok(crate::clipboard::Input::Image(_)) => {
                     self.set_toast("для вставки картинки вернитесь в звонок".into())
                 }
-                Err(error) => self.set_toast(error),
+                Err(error) => {
+                    remember_me::logging::warn(
+                        "clipboard",
+                        format_args!("paste failed: {}", remember_me::logging::escape(&error)),
+                    );
+                    self.set_toast(error)
+                }
             }
         }
         if let Some(rx) = &self.avatar_load
@@ -365,7 +389,13 @@ impl App {
                     self.apply_avatar();
                     self.set_toast("аватарка готова · обновлена для участников звонка".into());
                 }
-                Err(error) => self.set_toast(error),
+                Err(error) => {
+                    remember_me::logging::warn(
+                        "avatar",
+                        format_args!("load failed: {}", remember_me::logging::escape(&error)),
+                    );
+                    self.set_toast(error)
+                }
             }
         }
         if let Some((manual, rx)) = &self.update_result
@@ -376,12 +406,26 @@ impl App {
             match result {
                 Ok(Some(message)) => self.set_toast(message),
                 Ok(None) if manual => self.set_toast("установлена актуальная сборка".into()),
-                Err(error) if manual => self.set_toast(error),
+                Err(error) if manual => {
+                    remember_me::logging::warn(
+                        "update",
+                        format_args!("check failed: {}", remember_me::logging::escape(&error)),
+                    );
+                    self.set_toast(error)
+                }
+                Err(error) => remember_me::logging::debug(
+                    "update",
+                    format_args!("background check failed: {}", remember_me::logging::escape(&error)),
+                ),
                 _ => {}
             }
         }
         while let Ok(result) = self.open_results.1.try_recv() {
             if let Err(error) = result {
+                remember_me::logging::warn(
+                    "open",
+                    format_args!("{}", remember_me::logging::escape(&error)),
+                );
                 self.set_toast(error);
             }
         }
@@ -428,6 +472,10 @@ impl App {
         }
         for (id, idx) in failed {
             self.pending.remove(&id);
+            remember_me::logging::warn(
+                "chat",
+                format_args!("text ack timeout msg_id={id}"),
+            );
             if let Some(line) = self.chat.get_mut(idx) {
                 line.status = 2;
                 self.chat_layout.get_mut().take();
@@ -440,21 +488,44 @@ impl App {
             let path = path.to_owned();
             self.send_file(&path);
             self.input.clear();
+            self.input_cursor = 0;
+            return;
+        }
+        if self.input.is_empty() {
+            return;
+        }
+        if self.input.len() > LONG_TEXT_MAX {
+            self.set_toast(format!(
+                "текст больше {} КиБ — не помещается в файл сообщения",
+                LONG_TEXT_MAX / 1024
+            ));
             return;
         }
         if self.input.len() > crate::proto::TEXT_MAX {
-            self.set_toast(format!("сообщение длиннее {} байт", crate::proto::TEXT_MAX));
+            self.send_long_text();
             return;
         }
         let text = std::mem::take(&mut self.input);
         self.input_cursor = 0;
         self.chat_selected = None;
+        self.clear_text_selection();
         if text.is_empty() {
             return;
         }
         if self.session.is_none() {
+            remember_me::logging::warn(
+                "chat",
+                format_args!("send dropped: no active session len={}", text.len()),
+            );
+            self.input = text;
+            self.input_cursor = self.input.len();
+            self.set_toast("нет активного звонка".into());
             return;
         }
+        remember_me::logging::debug(
+            "chat",
+            format_args!("send text bytes={} msg_id={}", text.len(), self.msg_id + 1),
+        );
         let tx = self.session.as_ref().unwrap().cmd_tx.clone();
         self.msg_id += 1;
         let id = self.msg_id;
@@ -475,15 +546,68 @@ impl App {
         self.chat_scroll = 0;
     }
 
+    fn send_long_text(&mut self) {
+        if self.session.is_none() {
+            self.set_toast("нет активного звонка".into());
+            return;
+        }
+        let text = self.input.clone();
+        let path = match crate::storage::save_long_message(&text) {
+            Ok(path) => path,
+            Err(error) => {
+                remember_me::logging::error(
+                    "chat",
+                    format_args!(
+                        "long message file failed: {}",
+                        remember_me::logging::escape(&error.to_string())
+                    ),
+                );
+                self.set_toast(format!("не удалось создать файл сообщения: {error}"));
+                return;
+            }
+        };
+        remember_me::logging::info(
+            "chat",
+            format_args!(
+                "long text as file bytes={} path={}",
+                text.len(),
+                remember_me::logging::escape(&path.display().to_string())
+            ),
+        );
+        if !self
+            .session
+            .as_ref()
+            .unwrap()
+            .send(NetCmd::SendFile(path.clone()))
+        {
+            self.set_toast("сессия закрыта".into());
+            return;
+        }
+        self.input.clear();
+        self.input_cursor = 0;
+        self.chat_selected = None;
+        self.selected_link = None;
+        self.clear_text_selection();
+        self.chat_scroll = 0;
+    }
+
     fn send_file(&mut self, path: &str) {
         if path.trim().is_empty() {
             self.set_toast("укажите путь к файлу".into());
             return;
         }
         if let Some(session) = &self.session {
-            if !session.send(NetCmd::SendFile(crate::config::expand_path(path))) {
+            let path = crate::config::expand_path(path);
+            remember_me::logging::info(
+                "file",
+                format_args!("send request path={}", remember_me::logging::escape(&path.display().to_string())),
+            );
+            if !session.send(NetCmd::SendFile(path)) {
+                remember_me::logging::warn("file", format_args!("send rejected: session closed"));
                 self.set_toast("сессия закрыта".into());
             }
+        } else {
+            remember_me::logging::warn("file", format_args!("send ignored: no session"));
         }
     }
     fn open_link(&mut self, index: usize) {
@@ -546,6 +670,7 @@ impl App {
         });
     }
     fn received_text(&mut self, name: String, text: String) {
+        self.clear_text_selection();
         self.chat_layout.get_mut().take();
         self.chat.push(ChatLine {
             mine: false,
@@ -662,6 +787,7 @@ impl App {
                 self.chat = load_chat_log(&self.peer_file.clone().unwrap(), &self.cfg.name);
                 self.chat_scroll = 0;
                 self.chat_selected = None;
+                self.clear_text_selection();
                 let avatar = crate::avatar::display(None, &peer_name);
                 self.call_sel = 1;
                 self.peer = Some(PeerInfo {
@@ -694,6 +820,7 @@ impl App {
                 self.group_room = Some(format!("{room}@{server}"));
                 self.group_peers.clear();
                 self.chat_selected = None;
+                self.clear_text_selection();
                 self.peer = None;
                 self.pending.clear();
                 self.msg_id = 0;
@@ -786,11 +913,16 @@ impl App {
                 }
             }
             NetEvent::CallEnded(msg) => {
+                remember_me::logging::info(
+                    "session",
+                    format_args!("ended reason={}", remember_me::logging::escape(&msg)),
+                );
                 self.interrupt_transfers();
                 self.overlay = None;
                 self.engine.params.set_ptt_active(false);
                 self.file_input = None;
                 self.selected_link = None;
+                self.clear_text_selection();
                 self.peer = None;
                 self.group_room = None;
                 self.group_peers.clear();
@@ -811,6 +943,10 @@ impl App {
                 }
             }
             NetEvent::Fatal(msg) => {
+                remember_me::logging::error(
+                    "session",
+                    format_args!("fatal: {}", remember_me::logging::escape(&msg)),
+                );
                 self.status = format!("ошибка: {msg}");
                 self.stop_session();
                 self.mode = None;
@@ -823,6 +959,7 @@ impl App {
 
     pub fn start_host(&mut self) {
         self.stop_session();
+        remember_me::logging::info("app", format_args!("host session start port={}", self.cfg.port));
         self.engine.params.set_loopback(false);
         self.save_all();
         let sess = crate::net::spawn(
@@ -841,11 +978,19 @@ impl App {
         let target = match crate::net::resolve_connect_target(&target, &self.cfg.server_addr) {
             Ok(target) => target,
             Err(error) => {
+                remember_me::logging::warn(
+                    "app",
+                    format_args!("connect target rejected: {}", remember_me::logging::escape(&error)),
+                );
                 self.set_toast(error);
                 return;
             }
         };
         self.stop_session();
+        remember_me::logging::info(
+            "app",
+            format_args!("connect start target={}", remember_me::logging::escape(&target)),
+        );
         self.engine.params.set_loopback(false);
         self.conn_cursor = target.len();
         self.conn_input = target.clone();
@@ -865,6 +1010,7 @@ impl App {
 
     pub fn stop_session(&mut self) {
         self.interrupt_transfers();
+        self.clear_text_selection();
         self.file_input = None;
         if let Some(s) = self.session.as_mut() {
             s.stop();
@@ -893,6 +1039,7 @@ impl App {
         p.set_auto_gain(self.cfg.auto_gain);
         p.set_voice_filter(self.cfg.voice_filter);
         p.set_noise_suppression(self.cfg.noise_suppression);
+        p.set_noise_aggressiveness(self.cfg.noise_aggressiveness);
         self.cfg.save();
     }
 
@@ -999,6 +1146,7 @@ impl App {
     fn move_message(&mut self, delta: isize) {
         self.chat_scroll = 0;
         self.selected_link = None;
+        self.clear_text_selection();
         self.focus = Focus::Pane(Pane::Main);
         if self.chat.is_empty() {
             return;
@@ -1102,6 +1250,10 @@ impl App {
         }
     }
     fn push_log(&mut self, message: String) {
+        remember_me::logging::info(
+            "app",
+            format_args!("{}", remember_me::logging::escape(&message)),
+        );
         if self.log.len() >= 200 {
             self.log.remove(0);
         }
@@ -1207,6 +1359,34 @@ impl App {
                 });
             }
             return;
+        }
+        if a == Action::CopySelection {
+            if self.screen == Screen::Call && self.overlay.is_none() && self.file_input.is_none() {
+                self.copy_selection();
+            }
+            return;
+        }
+        match a {
+            Action::SelectStart(col, row) => {
+                if self.screen == Screen::Call
+                    && self.overlay.is_none()
+                    && self.file_input.is_none()
+                {
+                    self.on_select_start(col, row);
+                }
+                return;
+            }
+            Action::SelectDrag(col, row) => {
+                if self.screen == Screen::Call && self.overlay.is_none() {
+                    self.on_select_drag(col, row);
+                }
+                return;
+            }
+            Action::SelectEnd => {
+                self.on_select_end();
+                return;
+            }
+            _ => {}
         }
         if self.overlay == Some(Overlay::Media) {
             match a {
@@ -1434,7 +1614,7 @@ impl App {
                 &mut self.input,
                 &mut self.input_cursor,
                 value,
-                crate::proto::TEXT_MAX,
+                LONG_TEXT_MAX,
             );
         }
     }
@@ -1455,12 +1635,19 @@ impl App {
             self.conn_history_draft = None;
             Self::insert_text(&mut self.conn_input, &mut self.conn_cursor, &s, 4096);
         } else if self.screen == Screen::Call && self.focus == Focus::Input {
-            Self::insert_text(
-                &mut self.input,
-                &mut self.input_cursor,
-                &s,
-                crate::proto::TEXT_MAX,
-            );
+            if self.input.len() + s.len() > LONG_TEXT_MAX {
+                self.set_toast(format!(
+                    "текст больше {} КиБ — уменьшите вставку",
+                    LONG_TEXT_MAX / 1024
+                ));
+            } else {
+                Self::insert_text(
+                    &mut self.input,
+                    &mut self.input_cursor,
+                    &s,
+                    LONG_TEXT_MAX,
+                );
+            }
         }
     }
 
@@ -1583,10 +1770,299 @@ impl App {
     }
 
     fn copy_text(&mut self, text: String) {
+        let preview: String = text.chars().take(48).collect();
         match crate::clipboard::copy(&text) {
-            Ok(()) => self.set_toast(format!("скопировано: {text}")),
-            Err(e) => self.set_toast(format!("буфер обмена: {e}")),
+            Ok(()) => self.set_toast(format!("скопировано: {preview}")),
+            Err(e) => {
+                remember_me::logging::warn(
+                    "clipboard",
+                    format_args!("copy failed: {}", remember_me::logging::escape(&e.to_string())),
+                );
+                self.set_toast(format!("буфер обмена: {e}"))
+            }
         }
+    }
+
+    fn copy_current_message(&mut self) {
+        let Some(index) = self.chat_selected else {
+            self.set_toast("выберите сообщение в чате".into());
+            return;
+        };
+        let Some(line) = self.chat.get(index) else {
+            return;
+        };
+        if line.text.is_empty() {
+            self.set_toast("в сообщении нет текста".into());
+            return;
+        }
+        let text = line.text.clone();
+        self.copy_text(text);
+    }
+
+    fn selected_text(&self) -> Option<String> {
+        let selection = self.text_sel.filter(|selection| !selection.is_empty())?;
+        let line = self.chat.get(selection.message)?;
+        let mut start = selection.range().0.min(line.text.len());
+        let mut end = selection.range().1.min(line.text.len());
+        while start > 0 && !line.text.is_char_boundary(start) {
+            start -= 1;
+        }
+        while end > 0 && !line.text.is_char_boundary(end) {
+            end -= 1;
+        }
+        (start < end).then(|| line.text[start..end].to_string())
+    }
+
+    fn copy_selection(&mut self) {
+        if let Some(text) = self.selected_text() {
+            self.copy_text(text);
+            return;
+        }
+        self.copy_current_message();
+    }
+
+    fn clear_text_selection(&mut self) {
+        self.text_sel = None;
+        self.select_dragging = false;
+    }
+
+    fn boundary_in_row(chat: &[ChatLine], row: &crate::chat_links::Row, col: u16) -> Option<(usize, usize)> {
+        if let Some(glyph) = row
+            .glyphs
+            .iter()
+            .find(|glyph| col < glyph.col.saturating_add(glyph.width))
+        {
+            return Some((row.message, glyph.start));
+        }
+        if let Some(last) = row.glyphs.last() {
+            return Some((row.message, last.end));
+        }
+        let end = chat.get(row.message).map_or(0, |line| line.text.len());
+        Some((row.message, end))
+    }
+
+    fn selection_boundary_at(&self, layout: &crate::chat_links::Layout, row: usize, col: u16) -> Option<(usize, usize)> {
+        Self::boundary_in_row(&self.chat, layout.rows.get(row)?, col)
+    }
+
+    fn selection_point(&self, col: u16, row: u16) -> Option<(usize, usize)> {
+        let geo = self.chat_geometry.get();
+        if geo.width == 0 || geo.height == 0 {
+            return None;
+        }
+        let cache = self.chat_layout.borrow();
+        let layout = &cache.as_ref()?.layout;
+        if layout.rows.is_empty() {
+            return None;
+        }
+        let row_idx = if row < geo.y {
+            geo.start_row
+        } else if row >= geo.y.saturating_add(geo.height) {
+            geo.start_row + geo.height.saturating_sub(1) as usize
+        } else {
+            geo.start_row + (row - geo.y) as usize
+        };
+        let row_idx = row_idx.min(layout.rows.len() - 1);
+        let content_col = col
+            .saturating_sub(geo.x.saturating_add(2))
+            .min(geo.content_width);
+        self.selection_boundary_at(layout, row_idx, content_col)
+    }
+
+    fn begin_or_update_selection(&mut self, col: u16, row: u16, drag: bool) {
+        let Some((message, byte_col)) = self.selection_point(col, row) else {
+            return;
+        };
+        if !drag {
+            self.focus = Focus::Pane(Pane::Main);
+            self.selected_link = None;
+            self.chat_selected = Some(message);
+            self.text_sel = Some(TextSelection {
+                message,
+                anchor: byte_col,
+                focus: byte_col,
+            });
+            self.select_dragging = true;
+            return;
+        }
+        if !self.select_dragging {
+            return;
+        }
+        let Some(mut selection) = self.text_sel else {
+            return;
+        };
+        let focus = if message == selection.message {
+            byte_col
+        } else if message < selection.message {
+            0
+        } else {
+            self.chat
+                .get(selection.message)
+                .map_or(0, |line| line.text.len())
+        };
+        selection.focus = focus.min(
+            self.chat
+                .get(selection.message)
+                .map_or(focus, |line| line.text.len()),
+        );
+        self.text_sel = Some(selection);
+    }
+
+    fn move_selection(&mut self, action: Action) {
+        let Some(mut selection) = self.text_sel else {
+            return;
+        };
+        let Some(line) = self.chat.get(selection.message) else {
+            self.text_sel = None;
+            return;
+        };
+        let len = line.text.len();
+        let mut focus = selection.focus.min(len);
+        while focus > 0 && !line.text.is_char_boundary(focus) {
+            focus -= 1;
+        }
+        match action {
+            Action::Left => {
+                if focus > 0 {
+                    focus = line.text[..focus]
+                        .char_indices()
+                        .next_back()
+                        .map_or(0, |(i, _)| i);
+                }
+            }
+            Action::Right => {
+                if focus < len {
+                    focus += line.text[focus..]
+                        .chars()
+                        .next()
+                        .map_or(0, |c| c.len_utf8());
+                }
+            }
+            Action::Home | Action::End | Action::Up | Action::Down | Action::PageUp
+            | Action::PageDown => {
+                let cache = self.chat_layout.borrow();
+                let rows = cache.as_ref().map(|cache| cache.layout.rows.as_slice());
+                let message_rows: Vec<&crate::chat_links::Row> = rows
+                    .map(|rows| {
+                        rows.iter()
+                            .filter(|row| row.message == selection.message)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                let current_row = message_rows
+                    .iter()
+                    .position(|row| {
+                        row.glyphs
+                            .iter()
+                            .any(|glyph| focus >= glyph.start && focus <= glyph.end)
+                    })
+                    .unwrap_or_else(|| {
+                        message_rows
+                            .iter()
+                            .rposition(|row| {
+                                row.glyphs.last().is_some_and(|glyph| glyph.start <= focus)
+                            })
+                            .unwrap_or(0)
+                    });
+                match action {
+                    Action::Home | Action::End => {
+                        if let Some(row) = message_rows.get(current_row) {
+                            let first = row.glyphs.first().map(|g| g.start);
+                            let last = row.glyphs.last().map(|g| g.end);
+                            if let (Some(first), Some(last)) = (first, last) {
+                                focus = if action == Action::Home { first } else { last };
+                            } else {
+                                focus = if action == Action::Home { 0 } else { len };
+                            }
+                        } else {
+                            focus = if action == Action::Home { 0 } else { len };
+                        }
+                    }
+                    _ => {
+                        if !message_rows.is_empty() {
+                            let current_col = message_rows
+                                .get(current_row)
+                                .and_then(|row| {
+                                    row.glyphs
+                                        .iter()
+                                        .find(|glyph| focus >= glyph.start && focus <= glyph.end)
+                                        .map(|glyph| glyph.col)
+                                })
+                                .unwrap_or(0);
+                            let step = match action {
+                                Action::Up => -1isize,
+                                Action::Down => 1,
+                                Action::PageUp => {
+                                    -(self.chat_view_height.get().max(1) as isize)
+                                }
+                                Action::PageDown => self.chat_view_height.get().max(1) as isize,
+                                _ => 0,
+                            };
+                            let target = current_row
+                                .saturating_add_signed(step)
+                                .min(message_rows.len() - 1);
+                            if let Some(row) = message_rows.get(target)
+                                && let Some((_, byte)) =
+                                    Self::boundary_in_row(&self.chat, row, current_col)
+                            {
+                                focus = byte.min(len);
+                            }
+                        }
+                    }
+                }
+            }
+            _ => return,
+        }
+        selection.focus = focus;
+        self.text_sel = Some(selection);
+    }
+
+    fn on_select_start(&mut self, col: u16, row: u16) {
+        self.begin_or_update_selection(col, row, false);
+    }
+    fn on_select_drag(&mut self, col: u16, row: u16) {
+        self.begin_or_update_selection(col, row, true);
+    }
+    fn on_select_end(&mut self) {
+        self.select_dragging = false;
+        if self.text_sel.is_some_and(|selection| selection.is_empty()) {
+            self.text_sel = None;
+        } else if let Some(selection) = self.text_sel {
+            remember_me::logging::debug(
+                "ui",
+                format_args!(
+                    "selection message={} bytes={}..{}",
+                    selection.message,
+                    selection.range().0,
+                    selection.range().1
+                ),
+            );
+        }
+    }
+
+    fn toggle_text_selection(&mut self) {
+        if self.text_sel.is_some() {
+            self.clear_text_selection();
+            return;
+        }
+        let Some(index) = self.chat_selected.or_else(|| self.chat.len().checked_sub(1)) else {
+            return;
+        };
+        let Some(line) = self.chat.get(index) else {
+            return;
+        };
+        if line.text.is_empty() {
+            self.set_toast("в сообщении нет текста для выделения".into());
+            return;
+        }
+        self.focus = Focus::Pane(Pane::Main);
+        self.selected_link = None;
+        self.chat_selected = Some(index);
+        self.text_sel = Some(TextSelection {
+            message: index,
+            anchor: 0,
+            focus: line.text.len(),
+        });
     }
 
     fn incoming_action(&mut self, a: Action) {
@@ -1610,7 +2086,38 @@ impl App {
     }
 
     fn call_action(&mut self, a: Action) {
+        if self.focus == Focus::Pane(Pane::Main) && self.text_sel.is_some() {
+            match a {
+                Action::Left
+                | Action::Right
+                | Action::Up
+                | Action::Down
+                | Action::Home
+                | Action::End
+                | Action::PageUp
+                | Action::PageDown => {
+                    self.move_selection(a);
+                    return;
+                }
+                Action::Cancel => {
+                    self.clear_text_selection();
+                    return;
+                }
+                Action::TextSelect => {
+                    self.toggle_text_selection();
+                    return;
+                }
+                Action::CopyMessage | Action::CopySelection => {
+                    self.copy_selection();
+                    return;
+                }
+                _ => {}
+            }
+        }
         match a {
+            Action::CopyMessage => self.copy_current_message(),
+            Action::CopySelection => self.copy_selection(),
+            Action::TextSelect => self.toggle_text_selection(),
             Action::ToggleMute => {
                 let v = !self.engine.params.mute_mic();
                 self.engine.params.set_mute_mic(v);
@@ -1708,9 +2215,11 @@ impl App {
                 self.selected_link = None;
                 self.chat_selected = None;
                 self.chat_scroll = 0;
+                self.clear_text_selection();
             }
             Action::NextPane => {
                 self.selected_link = None;
+                self.clear_text_selection();
                 self.engine.params.set_ptt_active(false);
                 self.focus = match self.focus {
                     Focus::Pane(Pane::Side) => Focus::Pane(Pane::Main),
@@ -1735,6 +2244,7 @@ impl App {
             Action::Home => {
                 self.focus = Focus::Pane(Pane::Main);
                 self.chat_scroll = 0;
+                self.clear_text_selection();
                 if !self.chat.is_empty() {
                     self.chat_selected = Some(0);
                     self.selected_link = None;
@@ -1745,17 +2255,20 @@ impl App {
                 self.chat_selected = self.chat.len().checked_sub(1);
                 self.chat_scroll = 0;
                 self.selected_link = None;
+                self.clear_text_selection();
             }
             Action::PageUp => self.scroll_chat(true),
             Action::PageDown => self.scroll_chat(false),
             Action::Click(Pane::Side, i) => {
                 self.call_sel = i.min(self.participant_count().saturating_sub(1));
                 self.focus = Focus::Pane(Pane::Side);
+                self.clear_text_selection();
             }
             Action::Click(Pane::Main, index) => {
                 self.chat_scroll = 0;
                 self.focus = Focus::Pane(Pane::Main);
                 self.selected_link = None;
+                self.clear_text_selection();
                 self.chat_selected =
                     (!self.chat.is_empty()).then_some(index.min(self.chat.len().saturating_sub(1)));
             }
@@ -1961,6 +2474,10 @@ impl App {
             ROW_GAIN_IN => p.set_gain_in((p.gain_in() as i16 + d).clamp(0, 200) as u8),
             ROW_GAIN_PEER => p.set_gain_peer((p.gain_peer() as i16 + d).clamp(0, 200) as u8),
             ROW_VAD => p.set_vad_threshold((p.vad_threshold() as i16 + d).clamp(0, 100) as u8),
+            ROW_DENOISE => {
+                let level = (p.noise_aggressiveness() as i16 + d.signum()).clamp(1, 3) as u8;
+                p.set_noise_aggressiveness(level);
+            }
             _ => return,
         }
         self.cfg_save_state();
@@ -2182,6 +2699,7 @@ impl App {
         self.cfg.auto_gain = p.auto_gain();
         self.cfg.voice_filter = p.voice_filter();
         self.cfg.noise_suppression = p.noise_suppression();
+        self.cfg.noise_aggressiveness = p.noise_aggressiveness();
         self.cfg.save();
     }
 
@@ -2801,5 +3319,129 @@ mod tests {
             KeyEventKind::Press,
         );
         assert_eq!(app.screen, Screen::Home);
+    }
+
+    #[test]
+    fn text_selection_and_full_message_copy_extract_exact_source_text() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Call;
+        app.focus = Focus::Pane(Pane::Main);
+        app.chat.push(ChatLine {
+            mine: false,
+            name: "Друг".into(),
+            text: "Привет, мир!\nВторая строка".into(),
+            status: 3,
+            attachment: None,
+        });
+        app.chat_selected = Some(0);
+        app.toggle_text_selection();
+        assert_eq!(app.selected_text().as_deref(), Some("Привет, мир!\nВторая строка"));
+        app.text_sel = Some(crate::chat_links::TextSelection {
+            message: 0,
+            anchor: 10,
+            focus: 6,
+        });
+        assert_eq!(app.selected_text().as_deref(), Some("ве"));
+        app.text_sel = Some(crate::chat_links::TextSelection {
+            message: 0,
+            anchor: 14,
+            focus: usize::MAX,
+        });
+        assert_eq!(app.selected_text().as_deref(), Some("мир!\nВторая строка"));
+        app.on_action(Action::Cancel);
+        assert!(app.text_sel.is_none());
+        app.on_action(Action::CopyMessage);
+        assert!(app.toast.as_ref().unwrap().0.starts_with("скопировано: Привет, мир!"));
+    }
+
+    #[test]
+    fn ctrl_shift_c_copies_selection_and_does_not_quit() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Call;
+        app.focus = Focus::Pane(Pane::Main);
+        app.chat.push(ChatLine {
+            mine: false,
+            name: "Друг".into(),
+            text: "выделенный текст".into(),
+            status: 3,
+            attachment: None,
+        });
+        app.chat_selected = Some(0);
+        app.toggle_text_selection();
+        app.text_sel = Some(crate::chat_links::TextSelection {
+            message: 0,
+            anchor: 0,
+            focus: "выделенный".len(),
+        });
+        key(
+            &mut app,
+            KeyCode::Char('C'),
+            KeyModifiers::CONTROL | KeyModifiers::SHIFT,
+            KeyEventKind::Press,
+        );
+        assert!(!app.quit);
+        assert!(app.toast.as_ref().unwrap().0.contains("выделенный"));
+        assert_eq!(app.selected_text().as_deref(), Some("выделенный"));
+    }
+
+    #[test]
+    fn long_chat_text_is_written_to_a_private_file_and_sent_as_file() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Call;
+        let (session, mut commands) = crate::net::Session::for_test();
+        app.session = Some(session);
+        let long = "строка\n".repeat(400);
+        assert!(long.len() > crate::proto::TEXT_MAX);
+        app.input = long.clone();
+        app.input_cursor = app.input.len();
+        app.send_chat();
+        let path = match commands.try_recv().expect("file command") {
+            crate::net::NetCmd::SendFile(path) => path,
+            other => panic!("expected SendFile, got {other:?}"),
+        };
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), long);
+        assert!(app.input.is_empty());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(std::fs::metadata(&path).unwrap().permissions().mode() & 0o777, 0o600);
+        }
+    }
+
+    #[test]
+    fn boundary_sized_text_still_uses_regular_chat_message() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Call;
+        let (session, mut commands) = crate::net::Session::for_test();
+        app.session = Some(session);
+        app.input = "a".repeat(crate::proto::TEXT_MAX);
+        app.send_chat();
+        assert!(matches!(commands.try_recv(), Ok(crate::net::NetCmd::Text(_))));
+        assert_eq!(app.chat.len(), 1);
+    }
+
+    #[test]
+    fn pasting_more_than_text_limit_is_not_silently_dropped() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Call;
+        app.focus = Focus::Input;
+        let big = "x".repeat(crate::proto::TEXT_MAX + 10);
+        app.on_action(Action::Paste(big.clone()));
+        assert_eq!(app.input, big);
+        app.input.clear();
+        app.on_action(Action::Paste("y".repeat(LONG_TEXT_MAX + 1)));
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn denoise_aggressiveness_cycles_in_settings() {
+        let mut app = App::for_test(Config::default());
+        app.screen = Screen::Settings;
+        app.settings_sel = ROW_DENOISE;
+        app.engine.params.set_noise_aggressiveness(1);
+        app.on_action(Action::Right);
+        assert_eq!(app.engine.params.noise_aggressiveness(), 2);
+        app.on_action(Action::Left);
+        assert_eq!(app.engine.params.noise_aggressiveness(), 1);
     }
 }

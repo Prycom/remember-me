@@ -29,6 +29,9 @@ pub struct Config {
     pub voice_filter: bool,
     /// Optional RNNoise suppression of background noise / keyboard sounds.
     pub noise_suppression: bool,
+    /// 1 = RNNoise only, 2 = RNNoise + moderate spectral post-filter,
+    /// 3 = RNNoise + strong spectral post-filter.
+    pub noise_aggressiveness: u8,
     /// адрес ретранслятора для звонков по коду комнаты ("1.2.3.4:51900")
     pub server_addr: String,
     /// Empty uses the platform Downloads directory.
@@ -80,6 +83,7 @@ impl Default for Config {
             auto_gain: true,
             voice_filter: false,
             noise_suppression: false,
+            noise_aggressiveness: 2,
             server_addr: String::new(),
             download_dir: String::new(),
             clipboard_dir: String::new(),

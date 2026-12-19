@@ -57,6 +57,15 @@ fn save_image(
 }
 
 pub fn copy(text: &str) -> std::io::Result<()> {
+    // OSC 52 is capped or dropped by some terminals for very large payloads.
+    // Prefer the desktop clipboard for large selections, then fall back to
+    // OSC 52 so SSH/tmux sessions still work.
+    if text.len() > 64 * 1024
+        && let Ok(mut clipboard) = arboard::Clipboard::new()
+        && clipboard.set_text(text.to_owned()).is_ok()
+    {
+        return Ok(());
+    }
     let mut stdout = std::io::stdout();
     stdout.write_all(b"\x1b]52;c;")?;
     stdout.write_all(encode(text).as_bytes())?;

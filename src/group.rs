@@ -96,7 +96,13 @@ async fn send(
         .await;
 }
 fn trace(message: &str) {
-    if std::env::var("RM_DEBUG").ok().as_deref() == Some("1") {
+    if remember_me::logging::debug_enabled() {
+        remember_me::logging::debug(
+            "group",
+            format_args!("{}", remember_me::logging::escape(message)),
+        );
+    }
+    if remember_me::logging::debug_mirror() {
         eprintln!("[group] {message}");
     }
 }
@@ -121,6 +127,10 @@ pub async fn run(
     )
     .await
     {
+        remember_me::logging::error(
+            "group",
+            format_args!("{}", remember_me::logging::escape(&error)),
+        );
         let _ = events.send(NetEvent::Fatal(error));
     }
 }
